@@ -1,0 +1,11 @@
+{
+  "panel_token": "REPLACE_WITH_YOUR_HONOR8_PANEL_TOKEN",
+  "phone_port": 8899,
+  "default_lan_ip": "192.168.1.100",
+  "aliyun_host": "relay.example.com",
+  "aliyun_user": "frd-panel-viewer",
+  "aliyun_port": 22,
+  "aliyun_remote_panel_port": 22899,
+  "aliyun_host_key": "ssh-ed25519 REPLACE_WITH_YOUR_RELAY_SERVER_ED25519_HOST_PUBLIC_KEY",
+  "viewer_private_key": "-----BEGIN OPENSSH PRIVATE KEY-----\nREPLACE_WITH_YOUR_LEAST_PRIVILEGE_VIEWER_ED25519_PRIVATE_KEY\n-----END OPENSSH PRIVATE KEY-----\n"
+}

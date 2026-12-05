@@ -1,0 +1,199 @@
+--- a/cogl/cogl/driver/gl/cogl-framebuffer-gl.c
++++ b/cogl/cogl/driver/gl/cogl-framebuffer-gl.c
+@@ -42,6 +42,7 @@
+ #include "cogl/driver/gl/cogl-util-gl-private.h"
+ #include "cogl/driver/gl/cogl-framebuffer-gl-private.h"
+ #include "cogl/driver/gl/cogl-bitmap-gl-private.h"
++#include "cogl/driver/gl/cogl-frd-readback-fused.h"
+ #include "cogl/driver/gl/cogl-buffer-impl-gl-private.h"
+   #include "cogl/driver/gl/cogl-driver-gl-private.h"
+   #include "cogl/driver/gl/cogl-texture-driver-gl-private.h"
+@@ -494,6 +495,61 @@
+ }
+ /* END_FRD_READBACK_SCRATCH */
+ 
++/* Restricted to the real physical FRD CPU-copy bitmap, never a GL buffer
++ * offset or unrelated readback. The generic conversion remains the fallback.
++ */
++static gboolean
++try_frd_fused_readback_conversion (CoglFramebuffer *framebuffer,
++                                    CoglContext *ctx,
++                                    CoglBitmap *src,
++                                    CoglBitmap *dst,
++                                    gboolean flip_y)
++{
++  const int width = cogl_bitmap_get_width (src);
++  const int height = cogl_bitmap_get_height (src);
++  const int src_stride = cogl_bitmap_get_rowstride (src);
++  const int dst_stride = cogl_bitmap_get_rowstride (dst);
++  const CoglPixelFormat src_format = cogl_bitmap_get_format (src);
++  const CoglPixelFormat dst_format = cogl_bitmap_get_format (dst);
++  g_autoptr (GError) ignored = NULL;
++  uint8_t *src_data, *dst_data;
++  gboolean converted;
++
++  if (G_BYTE_ORDER != G_LITTLE_ENDIAN || !COGL_IS_ONSCREEN (framebuffer) ||
++      ctx->driver_id != COGL_DRIVER_ID_GLES2 || width != 1080 || height != 1920 ||
++      cogl_bitmap_get_width (dst) != width || cogl_bitmap_get_height (dst) != height ||
++      (src_format & ~COGL_PREMULT_BIT) != COGL_PIXEL_FORMAT_RGBA_8888 ||
++      dst_format != COGL_PIXEL_FORMAT_BGRX_8888 ||
++      cogl_bitmap_get_buffer (src) || cogl_bitmap_get_buffer (dst) ||
++      src_stride < width * 4 || dst_stride < width * 4 ||
++      (gsize) height > G_MAXSIZE / (gsize) src_stride ||
++      (gsize) height > G_MAXSIZE / (gsize) dst_stride)
++    return FALSE;
++
++  src_data = _cogl_bitmap_map (src, COGL_BUFFER_ACCESS_READ, 0, &ignored);
++  if (!src_data)
++    return FALSE;
++  /* Read+write is required only to preserve the old whole-row padding flip. */
++  dst_data = _cogl_bitmap_map (dst, COGL_BUFFER_ACCESS_READ | COGL_BUFFER_ACCESS_WRITE,
++                              0, &ignored);
++  if (!dst_data)
++    {
++      _cogl_bitmap_unmap (src);
++      return FALSE;
++    }
++  {
++    COGL_TRACE_BEGIN_SCOPED (CoglReadbackFusedConversion,
++                             "Cogl::Readback::ConvertAndOrientRows");
++    converted = cogl_frd_copy_rgba8888_to_bgrx8888 (
++      src_data, (gsize) src_stride * height, src_stride,
++      dst_data, (gsize) dst_stride * height, dst_stride,
++      width, height, flip_y);
++  }
++  _cogl_bitmap_unmap (dst);
++  _cogl_bitmap_unmap (src);
++  return converted;
++}
++
+ static gboolean
+ cogl_gl_framebuffer_read_pixels_into_bitmap (CoglFramebufferDriver  *driver,
+                                              int                     x,
+@@ -523,6 +579,7 @@
+   gboolean format_mismatch;
+   gboolean stride_mismatch;
+   gboolean pack_invert_set;
++  gboolean frd_flip_consumed = FALSE;
+   int status = FALSE;
+ 
+   g_return_val_if_fail (cogl_pixel_format_get_n_planes (format) == 1, FALSE);
+@@ -645,7 +702,15 @@
+       {
+         COGL_TRACE_BEGIN_SCOPED (CoglReadbackConversion,
+                                  "Cogl::Readback::ConvertPixelFormat");
+-        succeeded = _cogl_bitmap_convert_into_bitmap (tmp_bmp, bitmap, error);
++        const gboolean needs_flip =
++          !cogl_framebuffer_is_y_flipped (framebuffer) &&
++          (source & COGL_READ_PIXELS_NO_FLIP) == 0 && !pack_invert_set;
++        succeeded = try_frd_fused_readback_conversion (framebuffer, ctx,
++                                                       tmp_bmp, bitmap, needs_flip);
++        if (succeeded)
++          frd_flip_consumed = needs_flip;
++        else
++          succeeded = _cogl_bitmap_convert_into_bitmap (tmp_bmp, bitmap, error);
+       }
+ 
+       _cogl_bitmap_set_format (bitmap, format);
+@@ -730,7 +795,7 @@
+         goto EXIT;
+     }
+ 
+-  if (!cogl_framebuffer_is_y_flipped (framebuffer) &&
++  if (!frd_flip_consumed && !cogl_framebuffer_is_y_flipped (framebuffer) &&
+       (source & COGL_READ_PIXELS_NO_FLIP) == 0 &&
+       !pack_invert_set)
+     {
+--- /dev/null
++++ b/cogl/cogl/driver/gl/cogl-frd-readback-fused.h
+@@ -0,0 +1,90 @@
++/* SPDX-License-Identifier: MIT */
++#pragma once
++
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++
++/* Byte-exact Cogl RGBA8888[_PRE] -> BGRX8888 conversion, with optional
++ * orientation. BGRX has no alpha: the real generic converter therefore does
++ * no (un)premultiplication and its real packer writes X=255, for ALL alpha.
++ *
++ * Caller proves the exact formats, exclusively owns both CPU mappings and
++ * keeps their storage alive throughout this call. This is not a PBO offset,
++ * DMA-BUF exporter or scanout-completion operation. Invalid inputs are rejected
++ * before the first destination write. Full stride*height extents are required
++ * because matching the old final whole-row flip also swaps padding bytes.
++ */
++#ifndef COGL_FRD_FUSED_LITTLE_ENDIAN
++# if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
++#  define COGL_FRD_FUSED_LITTLE_ENDIAN 1
++# else
++#  define COGL_FRD_FUSED_LITTLE_ENDIAN 0
++# endif
++#endif
++
++#define COGL_FRD_FUSED_MAX_BYTES ((size_t) 8 * 1024 * 1024)
++
++static inline bool
++cogl_frd_copy_rgba8888_to_bgrx8888 (const uint8_t *src,
++                                   size_t src_size,
++                                   size_t src_stride,
++                                   uint8_t *dst,
++                                   size_t dst_size,
++                                   size_t dst_stride,
++                                   size_t width,
++                                   size_t height,
++                                   bool flip_y)
++{
++  size_t row_bytes, src_extent, dst_extent;
++  uintptr_t src_address, dst_address;
++
++  if (!COGL_FRD_FUSED_LITTLE_ENDIAN || !src || !dst ||
++      !width || !height || width > SIZE_MAX / 4 ||
++      src_size > COGL_FRD_FUSED_MAX_BYTES ||
++      dst_size > COGL_FRD_FUSED_MAX_BYTES)
++    return false;
++  row_bytes = width * 4;
++  if (src_stride < row_bytes || dst_stride < row_bytes ||
++      height > SIZE_MAX / src_stride || height > SIZE_MAX / dst_stride)
++    return false;
++  src_extent = src_stride * height;
++  dst_extent = dst_stride * height;
++  if (src_extent > src_size || dst_extent > dst_size)
++    return false;
++
++  src_address = (uintptr_t) src;
++  dst_address = (uintptr_t) dst;
++  if (src_address > UINTPTR_MAX - src_extent ||
++      dst_address > UINTPTR_MAX - dst_extent ||
++      (src_address < dst_address + dst_extent &&
++       dst_address < src_address + src_extent))
++    return false;
++
++  for (size_t y = 0; y < height; y++)
++    {
++      const uint8_t *restrict in = src + y * src_stride;
++      uint8_t *restrict out = dst + (flip_y ? height - 1 - y : y) * dst_stride;
++      for (size_t x = 0; x < width; x++)
++        {
++          out[x * 4 + 0] = in[x * 4 + 2];
++          out[x * 4 + 1] = in[x * 4 + 1];
++          out[x * 4 + 2] = in[x * 4 + 0];
++          out[x * 4 + 3] = 255;
++        }
++    }
++
++  /* The original generic conversion leaves padding untouched; its following
++   * whole-row Y flip swaps that old padding. Preserve that exact byte result.
++   * The center row and no-flip case keep their original padding.
++   */
++  if (flip_y && dst_stride != row_bytes)
++    for (size_t y = 0; y < height / 2; y++)
++      for (size_t x = row_bytes; x < dst_stride; x++)
++        {
++          uint8_t value = dst[y * dst_stride + x];
++          dst[y * dst_stride + x] = dst[(height - 1 - y) * dst_stride + x];
++          dst[(height - 1 - y) * dst_stride + x] = value;
++        }
++  return true;
++}

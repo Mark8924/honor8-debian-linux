@@ -1,0 +1,21 @@
+[Unit]
+Description=Honor 8 IP reporting and reverse SSH relay
+Wants=NetworkManager.service ssh.service
+After=NetworkManager.service ssh.service
+
+[Service]
+Type=exec
+Environment=FRD_RELAY_HOST=relay.example.com
+ExecStart=/usr/bin/python3 -I -S -B /usr/local/libexec/frd-relay
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectHome=yes
+ProtectSystem=strict
+PrivateTmp=yes
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

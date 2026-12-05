@@ -1,0 +1,17 @@
+--- upstream/accessibility.js
++++ final/accessibility.js
+@@ -89,10 +89,10 @@
+     _syncMenuVisibility() {
+         this._syncMenuVisibilityIdle = 0;
+ 
+-        let alwaysShow = this._a11ySettings.get_boolean(KEY_ALWAYS_SHOW);
+-        let items = this.menu._getMenuItems();
+-
+-        this.visible = alwaysShow || items.some(f => !!f.state);
++        // User policy: keep the phone's panel entry hidden even when the
++        // on-screen keyboard is enabled. Accessibility services and all their
++        // standard Settings controls remain independent of panel visibility.
++        this.visible = false;
+ 
+         return GLib.SOURCE_REMOVE;
+     }

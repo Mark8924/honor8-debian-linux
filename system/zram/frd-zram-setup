@@ -1,0 +1,52 @@
+#!/bin/sh
+set -eu
+
+ZRAM=/sys/block/zram0
+DEV=/dev/zram0
+DISKSIZE=4294967296       # 4 GiB uncompressed logical capacity
+MEMLIMIT=1932735283       # 1.8 GiB compressed physical RAM hard ceiling
+STREAMS=8                 # Kirin 950 8-core parallel LZ4 compression
+ALGO=lz4
+PRIORITY=100
+
+is_active() {
+    grep -q "^${DEV}[[:space:]]" /proc/swaps 2>/dev/null
+}
+
+case "${1:-start}" in
+    start)
+        if is_active; then
+            echo "zram0 already active"
+            exit 0
+        fi
+        [ -d "$ZRAM" ] || { echo "zram0 sysfs not found" >&2; exit 1; }
+        echo 1 > "$ZRAM/reset"
+        [ -w "$ZRAM/max_comp_streams" ] && echo "$STREAMS" > "$ZRAM/max_comp_streams"
+        echo "$ALGO" > "$ZRAM/comp_algorithm"
+        echo "$DISKSIZE" > "$ZRAM/disksize"
+        [ -w "$ZRAM/mem_limit" ] && echo "$MEMLIMIT" > "$ZRAM/mem_limit"
+        mkswap -L FRDZRAM "$DEV" >/dev/null
+        swapon -p "$PRIORITY" "$DEV"
+        ;;
+    stop)
+        if is_active; then
+            swapoff "$DEV"
+        fi
+        [ -w "$ZRAM/reset" ] && echo 1 > "$ZRAM/reset"
+        ;;
+    status)
+        swapon --show
+        if [ -f "$ZRAM/mm_stat" ]; then
+            printf 'algo=%s streams=%s disksize=%s mem_limit=%s\n' \
+                "$(cat "$ZRAM/comp_algorithm")" \
+                "$(cat "$ZRAM/max_comp_streams" 2>/dev/null || echo n/a)" \
+                "$(cat "$ZRAM/disksize")" \
+                "$(cat "$ZRAM/mem_limit" 2>/dev/null || echo n/a)"
+            printf 'mm_stat: %s\n' "$(cat "$ZRAM/mm_stat")"
+        fi
+        ;;
+    *)
+        echo "Usage: $0 {start|stop|status}" >&2
+        exit 2
+        ;;
+esac

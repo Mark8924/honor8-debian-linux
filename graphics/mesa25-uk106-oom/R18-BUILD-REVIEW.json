@@ -1,0 +1,13 @@
+{
+  "public_source_only": true,
+  "device_inputs": 0,
+  "parent": "r17",
+  "revision": "r18",
+  "intent": [
+    "Bound non-reclaimable UK10.6 BO cache to16MiB per device",
+    "Reject null user vertex buffer before adding attribute offset"
+  ],
+  "kernel_budget_change": false,
+  "target_execution": false,
+  "runtime_acceptance": false
+}

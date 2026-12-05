@@ -1,0 +1,271 @@
+--- upstream/keyboard.js
++++ final/keyboard.js
+@@ -3,6 +3,7 @@
+ import GLib from 'gi://GLib';
+ import GObject from 'gi://GObject';
+ import Meta from 'gi://Meta';
++import Pango from 'gi://Pango';
+ import Graphene from 'gi://Graphene';
+ import IBus from 'gi://IBus';
+ import Shell from 'gi://Shell';
+@@ -127,7 +128,95 @@
+             orientation: Clutter.Orientation.HORIZONTAL,
+             x_align: Clutter.ActorAlign.CENTER,
+         });
++        // Measure a complete Latin+CJK line using exactly the same button
++        // theme as the real candidates. It is never shown, picked or focused.
++        // Keep it parented so font/theme changes invalidate its size normally.
++        this._heightProbe = new St.Button({
++            label: 'Ag国ĀÁǍÀĒÉĚÈǐǜ',
++            visible: false,
++            reactive: false,
++            can_focus: false,
++        });
++        this.add_child(this._heightProbe);
++        this._heightIdleId = 0;
++        this._heightDirty = true;
++        this._heightReset = true;
++        this.connect('style-changed', () => this._queueHeightUpdate(true));
++        this.connect('destroy', () => {
++            if (this._heightIdleId)
++                GLib.source_remove(this._heightIdleId);
++            this._heightIdleId = 0;
++        });
++        this._queueHeightUpdate(true);
+         this.show();
++    }
++
++    vfunc_get_preferred_height(forWidth) {
++        const [minimum, natural] = super.vfunc_get_preferred_height(forWidth);
++        // Size negotiation must be read-only. Restyling actors here can
++        // invalidate the native layout/theme stack which is querying us.
++        const reserved = this._reservedCandidateHeight ?? natural;
++        return [Math.max(minimum, reserved), Math.max(natural, reserved)];
++    }
++
++    _queueHeightUpdate(reset = false) {
++        this._heightDirty = true;
++        this._heightReset ||= reset;
++        if (this._heightMeasuring || this._heightIdleId)
++            return;
++        this._heightIdleId = GLib.idle_add(GLib.PRIORITY_DEFAULT_IDLE, () => {
++            this._heightIdleId = 0;
++            this.prepareHeight();
++            return GLib.SOURCE_REMOVE;
++        });
++    }
++
++    prepareHeight() {
++        if (!this._heightProbe || this._heightMeasuring || !this._heightDirty)
++            return;
++        if (this._heightIdleId)
++            GLib.source_remove(this._heightIdleId);
++        this._heightIdleId = 0;
++        this._heightMeasuring = true;
++        try {
++            this.ensure_style();
++            let lineHeight = 0;
++            let textHeight = 0;
++            for (const state of [null, 'hover', 'active', 'focus']) {
++                if (state)
++                    this._heightProbe.add_style_pseudo_class(state);
++                this._heightProbe.ensure_style();
++                lineHeight = Math.max(lineHeight,
++                    this._heightProbe.get_preferred_height(-1)[1]);
++                textHeight = Math.max(textHeight,
++                    this._heightProbe.get_child().get_preferred_height(-1)[1]);
++                if (state)
++                    this._heightProbe.remove_style_pseudo_class(state);
++            }
++            this._heightProbe.ensure_style();
++            // A line's fallback fonts need typographic leading as well as
++            // button padding. Scale that leading with the measured text.
++            lineHeight += Math.ceil(textHeight * 0.2);
++            let [, reserved] = this.get_theme_node().adjust_preferred_height(
++                lineHeight, lineHeight);
++            for (const child of this.get_children()) {
++                if (child !== this._heightProbe && child.visible) {
++                    child.ensure_style();
++                    const [, height] = child.get_preferred_height(-1);
++                    const [, outer] = this.get_theme_node().adjust_preferred_height(
++                        height, height);
++                    reserved = Math.max(reserved, outer);
++                }
++            }
++            if (!this._heightReset)
++                reserved = Math.max(reserved, this._reservedCandidateHeight ?? 0);
++            this._reservedCandidateHeight = reserved;
++            this._heightReset = false;
++            this._heightDirty = false;
++            this.queue_relayout();
++        } finally {
++            this._heightMeasuring = false;
++        }
+     }
+ 
+     add(word, callback) {
+@@ -144,15 +233,22 @@
+             return Clutter.EVENT_STOP;
+         });
+         this.add_child(button);
++        this._queueHeightUpdate();
+     }
+ 
+     clear() {
+-        this.remove_all_children();
++        for (const child of this.get_children()) {
++            if (child !== this._heightProbe)
++                this.remove_child(child);
++        }
++        this._queueHeightUpdate();
+     }
+ 
+     setVisible(visible) {
+-        for (const child of this)
+-            child.visible = visible;
++        for (const child of this) {
++            if (child !== this._heightProbe)
++                child.visible = visible;
++        }
+     }
+ });
+ 
+@@ -189,8 +285,8 @@
+     _onCapturedEvent(actor, event) {
+         const targetActor = global.stage.get_event_actor(event);
+ 
+-        if (targetActor === this.actor ||
+-            this.actor.contains(targetActor))
++        if (targetActor && (targetActor === this.actor ||
++            this.actor.contains(targetActor)))
+             return Clutter.EVENT_PROPAGATE;
+ 
+         if (event.type() === Clutter.EventType.BUTTON_RELEASE || event.type() === Clutter.EventType.TOUCH_END)
+@@ -342,8 +438,8 @@
+         let release = type === Clutter.EventType.BUTTON_RELEASE || type === Clutter.EventType.TOUCH_END;
+         const targetActor = global.stage.get_event_actor(event);
+ 
+-        if (targetActor === this._boxPointer.bin ||
+-            this._boxPointer.bin.contains(targetActor))
++        if (targetActor && (targetActor === this._boxPointer.bin ||
++            this._boxPointer.bin.contains(targetActor)))
+             return Clutter.EVENT_PROPAGATE;
+ 
+         if (press)
+@@ -384,6 +480,15 @@
+             this._icon = child;
+         } else if (label) {
+             button.set_label(label);
++            // The terminal layout has 13 key units per row. Keep Tab/Ctrl/
++            // Caps/symbol labels readable within a single key, without
++            // changing key width, emitted keyvals or the touch mapping.
++            if (label.length > 1) {
++                // St.Button's label child is a Clutter.Text, not St.Label.
++                // Theme the button; set ellipsize on the text itself.
++                button.set_style('font-size: 0.9em;');
++                button.get_child().ellipsize = Pango.EllipsizeMode.NONE;
++            }
+         } else if (commitString) {
+             button.set_label(commitString);
+         }
+@@ -1161,6 +1266,8 @@
+             return false;
+ 
+         const actor = global.stage.get_event_actor(event);
++        if (!actor)
++            return false;
+ 
+         if (Main.layoutManager.keyboardBox.contains(actor) ||
+             !!actor._extendedKeys || !!actor.extendedKey) {
+@@ -1337,41 +1444,9 @@
+             return;
+         }
+ 
+-        if ((this._contentHint &
+-             (Clutter.InputContentHintFlags.AUTO_CAPITALIZATION |
+-              Clutter.InputContentHintFlags.TITLECASE)) !== 0) {
+-            if (this._surroundingTextId)
+-                return;
+-
+-            this._surroundingTextId =
+-                Main.inputMethod.connect('surrounding-text-set', () => {
+-                    const [text, cursor] = Main.inputMethod.getSurroundingText();
+-                    if (!text || cursor === 0) {
+-                        // First character in the buffer
+-                        this._setActiveLevel('shift');
+-                        return;
+-                    }
+-
+-                    const beforeCursor = GLib.utf8_substring(text, 0, cursor);
+-
+-                    if ((this._contentHint & Clutter.InputContentHintFlags.TITLECASE) !== 0) {
+-                        if (beforeCursor.charAt(beforeCursor.length - 1) === ' ')
+-                            this._setActiveLevel('shift');
+-                        else
+-                            this._setActiveLevel('default');
+-                    } else if ((this._contentHint & Clutter.InputContentHintFlags.AUTO_CAPITALIZATION) !== 0) {
+-                        if (beforeCursor.charAt(beforeCursor.trimEnd().length - 1) === '.')
+-                            this._setActiveLevel('shift');
+-                        else
+-                            this._setActiveLevel('default');
+-                    }
+-
+-                    Main.inputMethod.disconnect(this._surroundingTextId);
+-                    this._surroundingTextId = 0;
+-                });
+-            Main.inputMethod.request_surrounding();
+-            return;
+-        }
++        // The phone's user preference is lower-case sentence/title entry.
++        // Explicit upper-case fields and manually latched Shift/Caps remain
++        // available, without an asynchronous surrounding-text auto-shift.
+ 
+         if (userInputHappened && this._currentPage === this._layers['shift'])
+             this._setActiveLevel('default');
+@@ -1647,10 +1722,22 @@
+ 
+         this.width = monitor.width;
+ 
+-        if (monitor.width > monitor.height)
+-            this.height = monitor.height / 3;
+-        else
+-            this.height = monitor.height / 4;
++        // Keep the monitor fraction as a preferred size. Forcing height
++        // also forces Clutter's minimum and bypasses the key grid's actual
++        // minimum height, allowing the bottom row to overflow on short views.
++        this._preferredKeyboardHeight = monitor.height *
++            (monitor.width > monitor.height ? 1 / 3 : 0.28);
++        this.height = -1;
++        this.queue_relayout();
++    }
++
++    vfunc_get_preferred_height(forWidth) {
++        const [minimum, natural] = super.vfunc_get_preferred_height(forWidth);
++        // The monitor fraction remains the sizing policy. The aspect
++        // container's width-based natural height must not enlarge a landscape
++        // keyboard beyond that policy; only actual child minimum may do so.
++        return [minimum, Math.max(minimum,
++            this._preferredKeyboardHeight ?? natural)];
+     }
+ 
+     _updateKeys() {
+@@ -1786,6 +1873,9 @@
+     }
+ 
+     _animateShow() {
++        // Prepare theme-dependent candidate sizing before showing the OSK,
++        // never from its preferred-size vfunc or allocation callbacks.
++        this._suggestions.prepareHeight();
+         global.compositor.disable_unredirect();
+ 
+         if (this._focusWindow)
+@@ -1810,6 +1900,9 @@
+         this._keyboardHeightNotifyId = keyboardBox.connect('notify::height', () => {
+             this.translation_y = -this.height;
+         });
++        // Intrinsic size may change while the show transition is running,
++        // before this height notification was connected.
++        this.translation_y = -this.height;
+ 
+         // Toggle visibility so the keyboardBox can update its chrome region.
+         if (!Meta.is_wayland_compositor()) {

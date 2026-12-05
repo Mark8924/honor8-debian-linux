@@ -1,0 +1,57 @@
+#!/bin/sh
+set -eu
+
+threshold=/sys/class/hw_power/charger/charge_data/charge_control_end_threshold
+configuration=/etc/frd-charge-limit
+battery=/sys/class/power_supply/Battery
+
+normalize() {
+    case "$1" in
+        off|0|100) printf '0\n' ;;
+        [5-9][0-9]) printf '%s\n' "$1" ;;
+        *) printf '%s\n' 'Use off, 50–99 (%), or 100 (stock charging).' >&2; return 2 ;;
+    esac
+}
+
+configured_limit() {
+    if [ -f "$configuration" ]; then
+        normalize "$(cat "$configuration")"
+    else
+        printf '0\n'
+    fi
+}
+
+require_driver() {
+    if [ ! -e "$threshold" ]; then
+        printf '%s\n' 'This kernel does not expose the Honor 8 charging limit.' >&2
+        exit 1
+    fi
+}
+
+case "${1:-status}" in
+    status)
+        printf 'Configured threshold (0 = off): %s\n' "$(configured_limit)"
+        require_driver
+        printf 'Kernel threshold (0 = off): %s\n' "$(cat "$threshold")"
+        printf 'Battery: %s%%, %s\n' "$(cat "$battery/capacity")" "$(cat "$battery/status")"
+        ;;
+    --apply)
+        require_driver
+        configured_limit > "$threshold"
+        ;;
+    *)
+        limit=$(normalize "$1")
+        require_driver
+        previous=$(cat "$threshold")
+        tmp=$(mktemp "$configuration.XXXXXX")
+        trap 'rm -f "$tmp"' EXIT
+        printf '%s\n' "$limit" > "$tmp"
+        chmod 0644 "$tmp"
+        printf '%s\n' "$limit" > "$threshold"
+        if ! mv -f "$tmp" "$configuration"; then
+            printf '%s\n' "$previous" > "$threshold"
+            exit 1
+        fi
+        printf 'Charging threshold: %s (0 = off)\n' "$limit"
+        ;;
+esac

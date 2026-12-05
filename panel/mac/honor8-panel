@@ -1,0 +1,143 @@
+#!/usr/bin/env python3
+"""CLI controller for Honor 8 Monitoring Panel (Mac auto-router + Honor 8 service)."""
+
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import time
+import urllib.request
+
+URL = "http://127.0.0.1:8899"
+TOKEN_FILE = Path.home() / ".config/honor8-panel/token"
+PLIST = Path.home() / "Library/LaunchAgents/com.honor8.panel.plist"
+LABEL = "com.honor8.panel"
+
+
+def get_json(path, method="GET", body=None):
+    data = json.dumps(body).encode() if body is not None else None
+    headers = {"Content-Type": "application/json"} if data else {}
+    req = urllib.request.Request(URL + path, data=data, headers=headers, method=method)
+    with urllib.request.urlopen(req, timeout=8) as resp:
+        return json.loads(resp.read().decode())
+
+
+def print_status(st):
+    active = st.get("active_route", "unknown")
+    mode = st.get("mode", "auto")
+    lan = st.get("lan", {})
+    ali = st.get("aliyun", {})
+    badge = "🟢 内网直连" if active == "lan" else ("🟠 阿里云转发" if active == "aliyun" else "🔴 离线")
+    print(f"Honor 8 监控面板：{URL}")
+    print(f"当前通道：{badge}  （策略: {mode}）")
+    print(f"  · 内网直连：{lan.get('ip') or '--'}:{lan.get('port', 8899)}  "
+          f"{'可达 ' + str(lan.get('rtt_ms')) + ' ms' if lan.get('ok') else '不可达'}")
+    print(f"  · 公网中继：{ali.get('host') or 'relay.example.com'} → :{ali.get('port', 22899)}  "
+          f"{'就绪 ' + str(ali.get('rtt_ms')) + ' ms' if ali.get('ok') else '未就绪'}")
+
+
+def domain_target():
+    return f"gui/{os.getuid()}/{LABEL}"
+
+
+def start_router():
+    if not PLIST.exists():
+        print(f"未找到 LaunchAgent 配置：{PLIST}", file=sys.stderr)
+        return 1
+    subprocess.run(["/bin/launchctl", "bootstrap", f"gui/{os.getuid()}", str(PLIST)],
+                   stderr=subprocess.DEVNULL, check=False)
+    subprocess.run(["/bin/launchctl", "kickstart", "-k", domain_target()], check=False)
+    for _ in range(12):
+        time.sleep(0.4)
+        try:
+            st = get_json("/_router/status")
+            print("Mac 本地智能路由已启动。")
+            print_status(st)
+            return 0
+        except Exception:
+            pass
+    print("Mac 本地智能路由已触发启动，请稍后运行 honor8-panel status 查看。")
+    return 0
+
+
+def stop_router():
+    res = subprocess.run(["/bin/launchctl", "bootout", domain_target()],
+                         capture_output=True, text=True, check=False)
+    if res.returncode == 0:
+        print("Mac 本地智能路由已停止（http://127.0.0.1:8899 已关闭）。")
+    else:
+        print("Mac 本地智能路由当前未运行。")
+    return 0
+
+
+def phone_ctl(action):
+    res = subprocess.run(["/usr/bin/ssh", "honor8", "systemctl", action, "frd-panel.service"], check=False)
+    if action in ("start", "stop", "restart") and res.returncode == 0:
+        st = subprocess.run(["/usr/bin/ssh", "honor8", "systemctl", "is-active", "frd-panel.service"],
+                            capture_output=True, text=True, check=False)
+        print(f"荣耀 8 面板服务 (frd-panel.service): {st.stdout.strip() or 'inactive'}")
+    return res.returncode
+
+
+def print_help():
+    print("""用法：honor8-panel [子命令]
+  (无参数) / open     查看状态并在浏览器打开 http://127.0.0.1:8899
+  status              查看双通道连接状态与延迟
+  start               启动 Mac 本地智能路由 (127.0.0.1:8899)
+  stop                停止 Mac 本地智能路由
+  restart             重启 Mac 本地智能路由
+  auto | lan | aliyun 切换路由策略（自动优先内网 / 强制内网 / 强制阿里云）
+  probe               立即重新探测双通道延迟
+  token               显示访问令牌（供手机或外网直连认证用）
+  phone-status        查看荣耀 8 手机端 frd-panel.service 运行状态
+  phone-start         启动荣耀 8 手机端面板服务
+  phone-stop          停止荣耀 8 手机端面板服务
+  phone-restart       重启荣耀 8 手机端面板服务""")
+
+
+def main():
+    arg = sys.argv[1] if len(sys.argv) > 1 else "open"
+    if arg in ("-h", "--help", "help"):
+        print_help()
+        return 0
+    if arg == "token":
+        print(TOKEN_FILE.read_text().strip() if TOKEN_FILE.exists() else "未找到令牌文件")
+        return 0
+    if arg == "start":
+        return start_router()
+    if arg == "stop":
+        return stop_router()
+    if arg == "restart":
+        stop_router()
+        time.sleep(0.5)
+        return start_router()
+    if arg.startswith("phone-"):
+        act = arg.removeprefix("phone-")
+        if act in ("start", "stop", "restart", "status"):
+            return phone_ctl(act)
+        print_help()
+        return 2
+    if arg in ("auto", "lan", "aliyun"):
+        st = get_json("/_router/mode", method="POST", body={"mode": arg})
+        print_status(st)
+        return 0
+    if arg == "probe":
+        st = get_json("/_router/probe", method="POST", body={})
+        print_status(st)
+        return 0
+    try:
+        st = get_json("/_router/status")
+    except Exception:
+        print("Mac 本地路由未运行，正在自动启动...")
+        if start_router() != 0:
+            return 1
+        st = get_json("/_router/status")
+    print_status(st)
+    if arg == "open":
+        subprocess.run(["/usr/bin/open", URL], check=False)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

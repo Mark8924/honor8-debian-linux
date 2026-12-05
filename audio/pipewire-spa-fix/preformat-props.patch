@@ -1,0 +1,23 @@
+--- a/spa/plugins/audioconvert/audioconvert.c
++++ b/spa/plugins/audioconvert/audioconvert.c
+@@ -1876,6 +1876,11 @@
+ 	if (dir->have_format)
+ 		remap_volumes(this, &dir->format);
+ 
++	/* Props change even before channelmix has a negotiated format.
++	 * Notify readers now; only the DSP operation needs a mixer. */
++	this->info.change_mask |= SPA_NODE_CHANGE_MASK_PARAMS;
++	this->params[IDX_Props].user++;
++
+ 	if (this->mix.set_volume == NULL)
+ 		return;
+ 
+@@ -1892,8 +1897,6 @@
+ 			SPA_CLAMPF(this->props.volume, this->props.min_volume, this->props.max_volume),
+ 			vol->mute, vol->n_volumes, volumes);
+ 
+-	this->info.change_mask |= SPA_NODE_CHANGE_MASK_PARAMS;
+-	this->params[IDX_Props].user++;
+ }
+ 
+ static char *format_position(char *str, size_t len, uint32_t channels, uint32_t *position)

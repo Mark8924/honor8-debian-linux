@@ -1,0 +1,7 @@
+{
+  "uuid": "frd-window-placement-v2@honor8.local",
+  "name": "Honor 8 window placement",
+  "description": "Keep restored windows inside the monitor work area.",
+  "shell-version": ["48"],
+  "version": 2
+}

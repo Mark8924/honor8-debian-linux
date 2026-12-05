@@ -1,0 +1,14 @@
+[Unit]
+Description=Honor 8 4 GiB LZ4 ZRAM compressed swap (1.8 GiB RAM ceiling)
+DefaultDependencies=no
+After=local-fs.target
+Before=swap.target multi-user.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/frd-zram-setup start
+ExecStop=/usr/local/sbin/frd-zram-setup stop
+
+[Install]
+WantedBy=swap.target multi-user.target

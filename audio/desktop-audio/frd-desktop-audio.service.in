@@ -1,0 +1,27 @@
+# Template only; bootstrap verifies the actual boot/session on every start.
+[Unit]
+Wants=alsa-restore.service
+After=alsa-restore.service alsa-state.service
+Wants=rtkit-daemon.service
+After=rtkit-daemon.service
+Description=FRD desktop speaker route and standard PipeWire session
+BindsTo=user@1000.service frd-native-standard15.service
+After=user@1000.service frd-native-standard15.service
+PartOf=frd-native-desktop.target
+
+[Service]
+Type=notify
+NotifyAccess=main
+ExecStart=/usr/bin/python3 -E -S -B /opt/frd-desktop-audio-bootstrap-v3/bootstrap.py run --execute --seed @PRIVATE_SEED_PATH@ --seed-sha256 @PRIVATE_SEED_SHA256@
+ExecStopPost=/usr/bin/python3 -E -S -B /opt/frd-desktop-audio-bootstrap-v3/bootstrap.py cleanup --execute --seed @PRIVATE_SEED_PATH@ --seed-sha256 @PRIVATE_SEED_SHA256@
+RuntimeDirectory=frd-desktop-audio
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=yes
+UMask=0077
+KillMode=mixed
+Restart=no
+TimeoutStartSec=60
+TimeoutStopSec=45
+WatchdogSec=15
+StandardOutput=journal
+StandardError=journal

@@ -1,0 +1,878 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="obsidian">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <meta name="theme-color" content="#050914" />
+  <title>HONOR 8 · FRD-Linux 指挥舱</title>
+  <link rel="stylesheet" href="/vendor/xterm.css" />
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div class="bg-aurora" aria-hidden="true">
+    <div class="blob blob-1"></div>
+    <div class="blob blob-2"></div>
+    <div class="blob blob-3"></div>
+    <div class="bg-grid"></div>
+  </div>
+
+  <!-- Auth Gate Overlay (shown when accessed directly without Mac Router / Cookie) -->
+  <div id="auth-overlay" class="modal-backdrop hidden">
+    <div class="glass auth-card">
+      <div class="auth-badge">HONOR 8 · FRD-LINUX</div>
+      <h2>安全令牌验证</h2>
+      <p class="muted">检测到您正在直接访问手机面板。请输入面板访问令牌以解锁监控与硬件控制权限。</p>
+      <form id="auth-form">
+        <input id="auth-token-input" type="password" placeholder="粘贴 64 位访问令牌..." autocomplete="off" required />
+        <button type="submit" class="btn btn-primary full-width">解锁指挥舱</button>
+      </form>
+      <div id="auth-error" class="error-text"></div>
+    </div>
+  </div>
+
+  <!-- Route Switcher Modal -->
+  <div id="route-modal" class="modal-backdrop hidden">
+    <div class="glass modal-card route-modal-card">
+      <div class="modal-header">
+        <div>
+          <h3>双通道智能路由控制台</h3>
+          <p class="muted small">自动探测校园内网直连与阿里云反向转发，断网毫秒级无感切换</p>
+        </div>
+        <button class="icon-btn" id="close-route-modal" title="关闭">✕</button>
+      </div>
+      <div class="route-topology-box" id="modal-topology"></div>
+      <div class="route-metrics-grid" id="modal-route-metrics"></div>
+      <div class="route-mode-bar">
+        <span class="label-sm">路由策略：</span>
+        <div class="segmented" id="route-mode-group">
+          <button data-mode="auto" class="active">自动（优先内网）</button>
+          <button data-mode="lan">强制内网直连</button>
+          <button data-mode="aliyun">强制公网中继</button>
+        </div>
+        <button id="btn-reprobe-route" class="btn btn-cyan">⚡ 立即探测</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Service Logs Modal -->
+  <div id="logs-modal" class="modal-backdrop hidden">
+    <div class="glass modal-card logs-modal-card">
+      <div class="modal-header">
+        <div>
+          <h3 id="logs-modal-title">服务日志</h3>
+          <p class="muted small" id="logs-modal-sub">Systemd Journal</p>
+        </div>
+        <div class="row gap-8">
+          <button class="btn btn-ghost small" id="btn-refresh-unit-logs">刷新</button>
+          <button class="icon-btn" id="close-logs-modal">✕</button>
+        </div>
+      </div>
+      <pre id="logs-modal-body" class="log-pre"></pre>
+    </div>
+  </div>
+
+  <!-- File Preview Modal -->
+  <div id="file-modal" class="modal-backdrop hidden">
+    <div class="glass modal-card logs-modal-card">
+      <div class="modal-header">
+        <div>
+          <h3 id="file-modal-title">文件预览</h3>
+          <p class="muted small" id="file-modal-sub"></p>
+        </div>
+        <div class="row gap-8">
+          <a id="file-modal-download" class="btn btn-cyan small" href="#" download>下载文件</a>
+          <button class="icon-btn" id="close-file-modal">✕</button>
+        </div>
+      </div>
+      <pre id="file-modal-body" class="log-pre"></pre>
+    </div>
+  </div>
+
+  <!-- Toast Stack -->
+  <div id="toast-container" class="toast-container"></div>
+
+  <div class="app-shell">
+    <!-- Sidebar Navigation -->
+    <aside class="sidebar glass">
+      <div class="brand">
+        <div class="brand-emblem">
+          <div class="orb-ring"></div>
+          <span class="brand-icon">H8</span>
+        </div>
+        <div>
+          <div class="brand-title">HONOR 8</div>
+          <div class="brand-sub">FRD-Linux · Debian 13</div>
+        </div>
+      </div>
+
+      <nav class="nav-list" id="main-nav">
+        <button class="nav-item active" data-tab="overview">
+          <span class="nav-ico">◈</span>
+          <span class="nav-label" data-short="总览">实时总览</span>
+          <span class="nav-pill live-dot">LIVE</span>
+        </button>
+        <button class="nav-item" data-tab="power">
+          <span class="nav-ico">⚡</span>
+          <span class="nav-label" data-short="电力">电力与停电监测</span>
+        </button>
+        <button class="nav-item" data-tab="hardware">
+          <span class="nav-ico">✦</span>
+          <span class="nav-label" data-short="硬件">硬件控制台</span>
+        </button>
+        <button class="nav-item" data-tab="services">
+          <span class="nav-ico">⚙</span>
+          <span class="nav-label" data-short="服务">服务与守护</span>
+          <span class="nav-badge" id="nav-svc-count">--</span>
+        </button>
+        <button class="nav-item" data-tab="processes">
+          <span class="nav-ico">▦</span>
+          <span class="nav-label" data-short="进程">进程与存储</span>
+        </button>
+        <button class="nav-item" data-tab="console">
+          <span class="nav-ico">⌘</span>
+          <span class="nav-label" data-short="终端">日志与终端</span>
+        </button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <div class="mini-status-card">
+          <div class="mini-row">
+            <span class="muted">连续运行</span>
+            <strong class="mono" id="sb-uptime">--</strong>
+          </div>
+          <div class="mini-row">
+            <span class="muted">内核版本</span>
+            <span class="mono small" id="sb-kernel">4.4.23-frd24</span>
+          </div>
+          <div class="mini-row">
+            <span class="muted">内网 IP</span>
+            <span class="mono small cyan-text" id="sb-ip">--</span>
+          </div>
+          <div class="mini-row">
+            <span class="muted">北京时间</span>
+            <span class="mono small" id="sb-clock">--:--:--</span>
+          </div>
+        </div>
+      </div>
+    </aside>
+
+    <!-- Main Workspace -->
+    <main class="main-area">
+      <!-- Top Telemetry Bar -->
+      <header class="topbar glass">
+        <div class="topbar-left">
+          <div class="status-pulse-wrap">
+            <span id="stream-dot" class="pulse-dot online"></span>
+            <div>
+              <div class="topbar-title" id="page-title">实时遥测指挥舱</div>
+              <div class="topbar-sub mono" id="topbar-meta">Kirin 950 · Mali-T880 MP4 · 1080×1920</div>
+            </div>
+          </div>
+        </div>
+
+        <div class="topbar-right">
+          <!-- Interactive Dual-Route Pill -->
+          <button id="route-pill" class="route-pill" title="点击切换连接通道或查看延迟">
+            <span class="route-dot"></span>
+            <span class="route-text" id="route-pill-label">探测路由中...</span>
+            <span class="route-rtt mono" id="route-pill-rtt">-- ms</span>
+            <span class="route-caret">▾</span>
+          </button>
+
+          <!-- Quick Power Badge -->
+          <div class="quick-pill" id="top-power-pill" title="当前电源状态">
+            <span id="top-batt-icon">🔋</span>
+            <span class="mono" id="top-batt-text">--%</span>
+          </div>
+
+          <!-- Dedicated Light / Dark Mode Toggle + Accent Swatches -->
+          <button id="btn-dark-light" class="quick-pill mode-toggle-btn" title="一键切换浅色 / 深色模式">
+            <span id="mode-toggle-icon">☀</span>
+            <span id="mode-toggle-text">浅色</span>
+          </button>
+
+          <div class="theme-picker" id="theme-picker" title="切换配色主题">
+            <button data-theme="obsidian" class="theme-swatch active" style="--sw:#22d3ee" title="极夜霓虹 (深色)"></button>
+            <button data-theme="cyber" class="theme-swatch" style="--sw:#f43f5e" title="赛博脉冲 (深色)"></button>
+            <button data-theme="matrix" class="theme-swatch" style="--sw:#22c55e" title="终端绿洲 (深色)"></button>
+            <button data-theme="porcelain" class="theme-swatch" style="--sw:#f8fafc;box-shadow:inset 0 0 0 2px #94a3b8" title="极简白瓷 (浅色)"></button>
+          </div>
+        </div>
+      </header>
+
+      <!-- TAB 1: OVERVIEW -->
+      <section class="tab-panel active" id="tab-overview">
+        <!-- 4 Hero Radial Gauges -->
+        <div class="grid-4">
+          <div class="glass card gauge-card">
+            <div class="card-head">
+              <span class="card-kicker">KIRIN 950 · 8核</span>
+              <span class="pill pill-cyan mono" id="ov-load">Load --</span>
+            </div>
+            <div class="gauge-row">
+              <div class="svg-gauge" data-accent="cyan">
+                <svg viewBox="0 0 120 120">
+                  <circle class="g-track" cx="60" cy="60" r="48" />
+                  <circle class="g-arc" id="g-cpu" cx="60" cy="60" r="48" />
+                </svg>
+                <div class="g-center">
+                  <div class="g-val mono" id="val-cpu">--%</div>
+                  <div class="g-lbl">CPU</div>
+                </div>
+              </div>
+              <div class="core-eq-wrap">
+                <div class="core-eq" id="cpu-core-bars"></div>
+                <div class="cluster-meta mono" id="cpu-cluster-meta">A53 -- / A72 --</div>
+              </div>
+            </div>
+          </div>
+
+          <div class="glass card gauge-card">
+            <div class="card-head">
+              <span class="card-kicker">MALI-T880 MP4</span>
+              <span class="pill pill-violet mono" id="ov-gpu-gov">mali_ondemand</span>
+            </div>
+            <div class="gauge-row">
+              <div class="svg-gauge" data-accent="violet">
+                <svg viewBox="0 0 120 120">
+                  <circle class="g-track" cx="60" cy="60" r="48" />
+                  <circle class="g-arc" id="g-gpu" cx="60" cy="60" r="48" />
+                </svg>
+                <div class="g-center">
+                  <div class="g-val mono" id="val-gpu">--%</div>
+                  <div class="g-lbl">GPU</div>
+                </div>
+              </div>
+              <div class="gauge-stats">
+                <div class="stat-line"><span class="muted">频率</span><strong class="mono violet-text" id="ov-gpu-freq">-- MHz</strong></div>
+                <div class="stat-line"><span class="muted">温度</span><strong class="mono" id="ov-gpu-temp">-- °C</strong></div>
+                <div class="stat-line"><span class="muted">渲染</span><strong class="mono small">Panfrost HW</strong></div>
+              </div>
+            </div>
+          </div>
+
+          <div class="glass card gauge-card">
+            <div class="card-head">
+              <span class="card-kicker">内存与 ZRAM 交换</span>
+              <span class="pill pill-emerald mono" id="ov-swap">Swap --</span>
+            </div>
+            <div class="gauge-row">
+              <div class="svg-gauge" data-accent="emerald">
+                <svg viewBox="0 0 120 120">
+                  <circle class="g-track" cx="60" cy="60" r="48" />
+                  <circle class="g-arc" id="g-mem" cx="60" cy="60" r="48" />
+                </svg>
+                <div class="g-center">
+                  <div class="g-val mono" id="val-mem">--%</div>
+                  <div class="g-lbl">RAM</div>
+                </div>
+              </div>
+              <div class="gauge-stats">
+                <div class="stat-line"><span class="muted">已用</span><strong class="mono emerald-text" id="ov-mem-used">-- MB</strong></div>
+                <div class="stat-line"><span class="muted">可用</span><strong class="mono" id="ov-mem-avail">-- MB</strong></div>
+                <div class="stat-line"><span class="muted">Swap</span><strong class="mono cyan-text" id="ov-mem-swap">--</strong></div>
+              </div>
+            </div>
+            <div class="zram-mini-wrap" id="ov-zram-bar-wrap">
+              <div class="zram-mini-meta mono">
+                <span id="ov-zram-meta">ZRAM 检测中...</span>
+                <span id="ov-zram-pct">0%</span>
+              </div>
+              <div class="progress-mini zram-mini-track"><div id="ov-zram-fill" style="width:0%"></div></div>
+            </div>
+          </div>
+
+          <div class="glass card gauge-card">
+            <div class="card-head">
+              <span class="card-kicker">电池与供电状态</span>
+              <span class="pill pill-amber mono" id="ov-power-src">--</span>
+            </div>
+            <div class="gauge-row">
+              <div class="svg-gauge" data-accent="amber">
+                <svg viewBox="0 0 120 120">
+                  <circle class="g-track" cx="60" cy="60" r="48" />
+                  <circle class="g-arc" id="g-bat" cx="60" cy="60" r="48" />
+                </svg>
+                <div class="g-center">
+                  <div class="g-val mono" id="val-bat">--%</div>
+                  <div class="g-lbl" id="ov-bat-status">--</div>
+                </div>
+              </div>
+              <div class="gauge-stats">
+                <div class="stat-line"><span class="muted">电芯</span><strong class="mono amber-text" id="ov-bat-vi">--</strong></div>
+                <div class="stat-line"><span class="muted">输入</span><strong class="mono" id="ov-bat-inw">-- W</strong></div>
+                <div class="stat-line"><span class="muted">上限</span><strong class="mono" id="ov-bat-lim">--</strong></div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Dual-Route Live Topology + Quick Controls -->
+        <div class="grid-2-wide">
+          <div class="glass card">
+            <div class="card-head">
+              <div>
+                <h3>智能双通道连接拓扑</h3>
+                <p class="muted small">自动优先校园内网直连，离校或内网不可达时无感切换阿里云转发</p>
+              </div>
+              <button class="btn btn-ghost small" id="btn-open-route-modal">策略配置</button>
+            </div>
+            <div class="topology-canvas" id="overview-topology"></div>
+            <div class="net-meta-strip" id="overview-net-meta"></div>
+          </div>
+
+          <div class="glass card">
+            <div class="card-head">
+              <div>
+                <h3>快捷硬件操作坞</h3>
+                <p class="muted small">直控 Honor 8 物理硬件与守护功能</p>
+              </div>
+              <span class="mono small muted" id="quick-dpms-state">屏幕 --</span>
+            </div>
+            <div class="quick-actions-grid">
+              <button class="qa-btn" id="qa-wake"><span>☀</span><b>唤醒屏幕</b></button>
+              <button class="qa-btn" id="qa-sleep"><span>☾</span><b>熄灭屏幕</b></button>
+              <button class="qa-btn" id="qa-torch"><span>🔦</span><b id="qa-torch-lbl">闪光灯 关</b></button>
+              <button class="qa-btn" id="qa-find"><span>📳</span><b>震闪找手机</b></button>
+              <button class="qa-btn" id="qa-rainbow"><span>🌈</span><b>彩虹灯效</b></button>
+              <button class="qa-btn" id="qa-netkeeper"><span>🌐</span><b>校园网保活</b></button>
+            </div>
+            <div class="quick-slider-row">
+              <span class="muted small">背光亮度</span>
+              <input type="range" id="qa-brightness" min="0" max="100" value="30" />
+              <span class="mono small" id="qa-brightness-val">30%</span>
+            </div>
+            <div class="quick-limit-row">
+              <span class="muted small">充电上限</span>
+              <div class="chip-group" id="qa-limit-chips">
+                <button data-limit="60">60%</button>
+                <button data-limit="70">70%</button>
+                <button data-limit="80">80%</button>
+                <button data-limit="90">90%</button>
+                <button data-limit="off">不限</button>
+              </div>
+            </div>
+            <div class="quick-limit-row">
+              <span class="muted small">运行模式</span>
+              <div class="chip-group" id="qa-desktop-chips">
+                <button data-desktop="stop" id="qa-mode-headless">🧊 省电无头</button>
+                <button data-desktop="start" id="qa-mode-desktop">🖥 GNOME 桌面</button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Real-Time Rolling Charts -->
+        <div class="grid-3">
+          <div class="glass card chart-card">
+            <div class="card-head">
+              <div>
+                <h3>算力实时波形</h3>
+                <span class="muted small">CPU · Mali GPU · RAM (近 5 分钟)</span>
+              </div>
+              <div class="legend-inline">
+                <span><i style="background:var(--cyan)"></i>CPU</span>
+                <span><i style="background:var(--violet)"></i>GPU</span>
+                <span><i style="background:var(--emerald)"></i>RAM</span>
+              </div>
+            </div>
+            <div class="canvas-wrap"><canvas id="chart-compute"></canvas></div>
+          </div>
+
+          <div class="glass card chart-card">
+            <div class="card-head">
+              <div>
+                <h3>网络与磁盘吞吐</h3>
+                <span class="muted small" id="ov-net-rate">下行 -- · 上行 --</span>
+              </div>
+              <div class="legend-inline">
+                <span><i style="background:var(--cyan)"></i>下载</span>
+                <span><i style="background:var(--amber)"></i>上传</span>
+                <span><i style="background:var(--rose)"></i>磁盘</span>
+              </div>
+            </div>
+            <div class="canvas-wrap"><canvas id="chart-io"></canvas></div>
+          </div>
+
+          <div class="glass card chart-card">
+            <div class="card-head">
+              <div>
+                <h3>核心温度趋势</h3>
+                <span class="muted small" id="ov-temp-summary">SoC -- °C · 电池 -- °C</span>
+              </div>
+              <div class="legend-inline">
+                <span><i style="background:var(--rose)"></i>SoC</span>
+                <span><i style="background:var(--violet)"></i>GPU</span>
+                <span><i style="background:var(--amber)"></i>电池</span>
+              </div>
+            </div>
+            <div class="canvas-wrap"><canvas id="chart-thermal"></canvas></div>
+          </div>
+        </div>
+
+        <!-- Thermal Matrix + Core Services Strip -->
+        <div class="grid-2-wide">
+          <div class="glass card">
+            <div class="card-head">
+              <div>
+                <h3>12 区全机热成像矩阵</h3>
+                <p class="muted small">来自 Kirin 950 全板载热敏传感器与温控降频档位</p>
+              </div>
+            </div>
+            <div class="thermal-grid" id="thermal-grid"></div>
+            <div class="cooling-strip" id="cooling-strip"></div>
+          </div>
+
+          <div class="glass card">
+            <div class="card-head">
+              <div>
+                <h3>核心定制服务健康看板</h3>
+                <p class="muted small">FRD-Linux 定制守护与定时任务一览</p>
+              </div>
+              <button class="btn btn-ghost small" data-jump="services">全部服务 →</button>
+            </div>
+            <div class="core-health-grid" id="core-health-grid"></div>
+            <div class="claude-banner" id="claude-window-banner"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 2: POWER & DORM OUTAGE MONITOR -->
+      <section class="tab-panel" id="tab-power">
+        <div class="grid-4" id="power-kpi-grid">
+          <div class="glass card kpi-card">
+            <div class="card-kicker">外接电源状态</div>
+            <div class="kpi-big" id="pw-mains">--</div>
+            <div class="muted small mono" id="pw-vbus">Vbus -- · Ibus --</div>
+          </div>
+          <div class="glass card kpi-card">
+            <div class="card-kicker" id="pw-outage-title">近 7 天宿舍停电次数</div>
+            <div class="kpi-big amber-text mono" id="pw-outage-count">--</div>
+            <div class="muted small" id="pw-outage-total">累计断电 --</div>
+          </div>
+          <div class="glass card kpi-card">
+            <div class="card-kicker">期间最低电量</div>
+            <div class="kpi-big rose-text mono" id="pw-min-bat">--%</div>
+            <div class="muted small" id="pw-bat-health">电池健康 --</div>
+          </div>
+          <div class="glass card kpi-card">
+            <div class="card-kicker">充电上限保护</div>
+            <div class="kpi-big emerald-text mono" id="pw-limit-now">--%</div>
+            <div class="muted small" id="pw-limit-hyst">回充迟滞 --%</div>
+          </div>
+        </div>
+
+        <div class="glass card">
+          <div class="card-head wrap-head">
+            <div>
+              <h3>多日历史电量曲线与宿舍停电时段标注</h3>
+              <p class="muted small">融合 UPower 电量采样与内核 bq25892 / USB3 CHARGER_DISCONNECT 精准断供事件（北京时间）</p>
+            </div>
+            <div class="row gap-8">
+              <div class="segmented" id="power-days-group">
+                <button data-days="1">24小时</button>
+                <button data-days="3">3 天</button>
+                <button data-days="7" class="active">7 天</button>
+                <button data-days="14">14 天</button>
+              </div>
+              <button class="btn btn-ghost small" id="btn-refresh-power">刷新</button>
+            </div>
+          </div>
+          <div class="power-chart-wrap">
+            <canvas id="chart-power-history"></canvas>
+            <div id="power-tooltip" class="chart-tooltip hidden"></div>
+          </div>
+          <div class="legend-inline mt-8">
+            <span><i style="background:var(--cyan)"></i>历史电量曲线</span>
+            <span><i style="background:rgba(244,63,94,0.35);border:1px solid var(--rose)"></i>外接电源断开（停电时段）</span>
+            <span><i style="background:var(--emerald);height:2px"></i>充电上限阈值线</span>
+          </div>
+        </div>
+
+        <div class="grid-2-wide">
+          <div class="glass card">
+            <div class="card-head">
+              <div>
+                <h3>宿舍停电事件账单</h3>
+                <p class="muted small">按北京时间自动配对断电与来电时刻</p>
+              </div>
+            </div>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr><th>日期</th><th>断电时刻</th><th>来电时刻</th><th>持续时长</th><th>最低电量</th></tr>
+                </thead>
+                <tbody id="outage-table-body">
+                  <tr><td colspan="5" class="muted center">正在加载内核供电日志...</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="glass card">
+            <div class="card-head">
+              <div>
+                <h3>充电器底层遥测与上限调节</h3>
+                <p class="muted small">实时读写华为 hw_power 充电控制节点并持久化</p>
+              </div>
+            </div>
+            <div class="kv-grid" id="charger-deep-kv"></div>
+            <div class="divider"></div>
+            <div class="control-block">
+              <div class="row between">
+                <label class="label-sm">自定义充电上限阈值 (50%–99%)</label>
+                <strong class="mono emerald-text" id="pw-slider-val">70%</strong>
+              </div>
+              <input type="range" id="pw-limit-slider" min="50" max="99" value="70" />
+              <div class="row gap-8 mt-10">
+                <button class="btn btn-primary" id="btn-apply-limit">应用并持久化上限</button>
+                <button class="btn btn-ghost" id="btn-disable-limit">关闭上限 (充至100%)</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 3: HARDWARE CONTROL LAB -->
+      <section class="tab-panel" id="tab-hardware">
+        <div class="grid-hw">
+          <!-- Virtual Phone Live Preview -->
+          <div class="glass card phone-stage-card">
+            <div class="card-head">
+              <div>
+                <h3>Honor 8 实时数字孪生</h3>
+                <p class="muted small">同步显示屏幕、呼吸灯、闪光灯与充电状态</p>
+              </div>
+            </div>
+            <div class="phone-stage">
+              <div class="phone-chassis" id="phone-twin">
+                <div class="phone-top-bezel">
+                  <span class="phone-camera"></span>
+                  <span class="phone-earpiece"></span>
+                  <span class="phone-led" id="twin-led"></span>
+                </div>
+                <div class="phone-screen" id="twin-screen">
+                  <div class="twin-time mono" id="twin-clock">--:--</div>
+                  <div class="twin-bat mono" id="twin-bat">--%</div>
+                  <div class="twin-sub" id="twin-sub">DPMS --</div>
+                  <div class="twin-bars">
+                    <span id="twin-cpu-pill">CPU --%</span>
+                    <span id="twin-gpu-pill">GPU --%</span>
+                  </div>
+                </div>
+                <div class="phone-bottom-bezel">
+                  <span class="honor-mark">honor</span>
+                </div>
+              </div>
+              <div class="torch-beam" id="twin-torch-beam"></div>
+            </div>
+            <div class="row center gap-8 mt-12">
+              <button class="btn btn-cyan" id="hw-btn-wake">☀ 唤醒亮屏</button>
+              <button class="btn btn-ghost" id="hw-btn-sleep">☾ 熄屏省电</button>
+            </div>
+          </div>
+
+          <!-- Controls Column -->
+          <div class="hw-controls-stack">
+            <!-- RGB Notification LED -->
+            <div class="glass card">
+              <div class="card-head">
+                <div>
+                  <h3>RGB 通知指示灯控制器</h3>
+                  <p class="muted small">直驱 /sys/class/leds/{red,green,blue} 支持硬件动画线程</p>
+                </div>
+                <span class="pill pill-cyan mono" id="hw-led-state">OFF</span>
+              </div>
+              <div class="led-mode-grid" id="led-mode-buttons">
+                <button data-mode="off">关闭</button>
+                <button data-mode="solid">纯色常亮</button>
+                <button data-mode="breathe">柔和呼吸</button>
+                <button data-mode="rainbow">赛博彩虹</button>
+                <button data-mode="police">红蓝警闪</button>
+                <button data-mode="battery">电量指示灯</button>
+              </div>
+              <div class="rgb-sliders">
+                <div class="rgb-row"><span class="rose-text mono">R</span><input type="range" id="led-r" min="0" max="255" value="0" /><span class="mono" id="led-r-v">0</span></div>
+                <div class="rgb-row"><span class="emerald-text mono">G</span><input type="range" id="led-g" min="0" max="255" value="210" /><span class="mono" id="led-g-v">210</span></div>
+                <div class="rgb-row"><span class="cyan-text mono">B</span><input type="range" id="led-b" min="0" max="255" value="255" /><span class="mono" id="led-b-v">255</span></div>
+              </div>
+              <div class="row gap-8 mt-10">
+                <button class="btn btn-primary small" id="btn-apply-rgb">应用 RGB 颜色</button>
+                <button class="btn btn-ghost small" data-rgb="0,255,220">霓虹青</button>
+                <button class="btn btn-ghost small" data-rgb="180,40,255">赛博紫</button>
+                <button class="btn btn-ghost small" data-rgb="255,140,0">琥珀橙</button>
+              </div>
+            </div>
+
+            <!-- Torch + Backlight + Vibrator + Audio -->
+            <div class="grid-2">
+              <div class="glass card">
+                <div class="card-head">
+                  <h3>闪光灯与背光</h3>
+                  <span class="mono small amber-text" id="hw-torch-val">0 / 9</span>
+                </div>
+                <div class="control-block">
+                  <div class="row between"><span class="muted small">后置双色温手电筒 (0–9 档)</span></div>
+                  <input type="range" id="hw-torch-slider" min="0" max="9" value="0" />
+                </div>
+                <div class="control-block mt-12">
+                  <div class="row between"><span class="muted small">LCD 屏幕背光</span><span class="mono small" id="hw-bl-val">--%</span></div>
+                  <input type="range" id="hw-bl-slider" min="0" max="100" value="30" />
+                </div>
+              </div>
+
+              <div class="glass card">
+                <div class="card-head">
+                  <h3>马达震动 · 音频 · 蓝牙</h3>
+                  <span class="mono small" id="hw-bt-badge">BT --</span>
+                </div>
+                <div class="row gap-8 wrap">
+                  <button class="btn btn-ghost small" data-vib="tap">短震提示</button>
+                  <button class="btn btn-ghost small" data-vib="double">双连震</button>
+                  <button class="btn btn-ghost small" data-vib="sos">SOS 摩斯</button>
+                  <button class="btn btn-amber small" data-vib="find_phone">🔦 声光找手机</button>
+                </div>
+                <div class="control-block mt-12">
+                  <div class="row between">
+                    <span class="muted small">PipeWire 桌面扬声器音量</span>
+                    <div class="row gap-8">
+                      <span class="mono small" id="hw-vol-val">--%</span>
+                      <button class="btn btn-ghost xs" id="hw-btn-mute">静音</button>
+                    </div>
+                  </div>
+                  <input type="range" id="hw-vol-slider" min="0" max="100" value="34" />
+                </div>
+              </div>
+            </div>
+
+            <!-- GPU Frequency Residency -->
+            <div class="glass card">
+              <div class="card-head">
+                <div>
+                  <h3>Mali-T880 GPU 频点驻留分布</h3>
+                  <p class="muted small">来自 /sys/class/devfreq/gpufreq/trans_stat 累计驻留占比</p>
+                </div>
+                <button class="btn btn-ghost small" id="btn-refresh-gpu-res">刷新</button>
+              </div>
+              <div id="gpu-residency-bars" class="residency-bars"></div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 4: SERVICES & TIMERS -->
+      <section class="tab-panel" id="tab-services">
+        <div class="glass card">
+          <div class="card-head wrap-head">
+            <div>
+              <h3>Honor 8 服务与守护中心</h3>
+              <p class="muted small">集中管理定制 FRD 服务与系统服务，远程关键守护已开启防误停保护</p>
+            </div>
+            <div class="row gap-8 wrap">
+              <input id="svc-search" class="search-input" type="search" placeholder="搜索服务名或说明..." />
+              <div class="segmented" id="svc-filter">
+                <button data-cat="all" class="active">全部</button>
+                <button data-cat="core">Honor 8 定制</button>
+                <button data-cat="system">系统服务</button>
+              </div>
+              <button class="btn btn-cyan small" id="btn-trigger-netkeeper">🌐 立即认证校园网</button>
+              <button class="btn btn-ghost small" id="btn-refresh-services">刷新</button>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr><th>服务单元</th><th>功能说明</th><th>状态</th><th>PID / 内存</th><th>操作</th></tr>
+              </thead>
+              <tbody id="services-table-body">
+                <tr><td colspan="5" class="muted center">正在加载 systemd 服务列表...</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="glass card">
+          <div class="card-head">
+            <div>
+              <h3>定时任务 (Systemd Timers)</h3>
+              <p class="muted small">包含网络保活心跳及系统例行维护定时任务</p>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr><th>定时器</th><th>触发服务</th><th>上次运行 (北京)</th><th>下次计划 (北京)</th></tr>
+              </thead>
+              <tbody id="timers-table-body"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 5: PROCESSES, STORAGE & FILES -->
+      <section class="tab-panel" id="tab-processes">
+        <div class="glass card">
+          <div class="card-head">
+            <div>
+              <h3>内存与 ZRAM 压缩交换详情</h3>
+              <p class="muted small">实时监控物理内存分配与 /dev/zram0 压缩池状态（占用、压缩比、物理上限）</p>
+            </div>
+            <span class="pill pill-cyan mono" id="mem-detail-badge">ZRAM --</span>
+          </div>
+          <div class="storage-grid" id="mem-zram-cards"></div>
+        </div>
+
+        <div class="glass card">
+          <div class="card-head">
+            <div>
+              <h3>存储分区与磁盘空间</h3>
+              <p class="muted small">20GB 内置 eMMC + 29GB microSD 扩展卡 + 原厂固件分区</p>
+            </div>
+          </div>
+          <div class="storage-grid" id="storage-cards"></div>
+        </div>
+
+        <div class="grid-2-equal">
+          <div class="glass card">
+            <div class="card-head wrap-head">
+              <div>
+                <h3>实时进程雷达</h3>
+                <p class="muted small">Top 60 进程 · 支持按 CPU 或内存排序</p>
+              </div>
+              <div class="row gap-8">
+                <input id="proc-search" class="search-input sm" type="search" placeholder="筛选进程..." />
+                <div class="segmented" id="proc-sort">
+                  <button data-sort="cpu" class="active">CPU</button>
+                  <button data-sort="mem">内存</button>
+                </div>
+                <button class="btn btn-ghost small" id="btn-refresh-procs">刷新</button>
+              </div>
+            </div>
+            <div class="table-wrap tall">
+              <table class="data-table compact">
+                <thead>
+                  <tr><th>PID</th><th>进程</th><th>用户</th><th>CPU%</th><th>RAM</th><th>操作</th></tr>
+                </thead>
+                <tbody id="proc-table-body"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="glass card">
+            <div class="card-head wrap-head">
+              <div>
+                <h3>轻量文件浏览器</h3>
+                <p class="muted small mono" id="file-cur-path">/home/frd</p>
+              </div>
+              <div class="row gap-6 wrap">
+                <button class="btn btn-ghost xs" data-dir="/home/frd">/home/frd</button>
+                <button class="btn btn-ghost xs" data-dir="/root">/root</button>
+                <button class="btn btn-ghost xs" data-dir="/opt">/opt</button>
+                <button class="btn btn-ghost xs" data-dir="/etc/systemd/system">systemd</button>
+                <button class="btn btn-ghost xs" data-dir="/var/log">/var/log</button>
+              </div>
+            </div>
+            <div class="table-wrap tall">
+              <table class="data-table compact">
+                <thead>
+                  <tr><th>名称</th><th>大小</th><th>权限</th><th>操作</th></tr>
+                </thead>
+                <tbody id="file-table-body"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 6: INTERACTIVE PTY TERMINAL & LIVE LOGS -->
+      <section class="tab-panel" id="tab-console">
+        <div class="glass card xterm-shell-card" id="xterm-card">
+          <div class="card-head wrap-head">
+            <div class="row gap-8 wrap">
+              <div class="term-dots" aria-hidden="true"><span></span><span></span><span></span></div>
+              <div>
+                <h3>交互式全彩终端 (Zsh PTY · TrueColor)</h3>
+                <p class="muted small">真实 Linux 伪终端 · 完整支持 root 权限、Pure 主题、语法高亮、Tab 补全、Ctrl+C 与 htop/vim/fastfetch</p>
+              </div>
+            </div>
+            <div class="row gap-8 wrap">
+              <span class="pill pill-emerald mono" id="term-status-pill">未连接</span>
+              <div class="segmented" id="term-user-group" title="切换终端登录身份">
+                <button data-user="root" class="active">root (UID 0)</button>
+                <button data-user="frd">frd 桌面</button>
+              </div>
+              <div class="row gap-6">
+                <button class="btn btn-ghost xs" id="term-font-dec" title="缩小字号">A-</button>
+                <button class="btn btn-ghost xs" id="term-font-inc" title="放大字号">A+</button>
+                <button class="btn btn-rose xs" id="term-ctrlc" title="发送中断信号 Ctrl+C">Ctrl+C</button>
+                <button class="btn btn-ghost xs" id="term-clear" title="清屏">清屏</button>
+                <button class="btn btn-cyan xs" id="term-reconnect" title="重新连接 PTY">重连</button>
+                <button class="btn btn-ghost xs" id="term-fullscreen" title="全屏 / 退出全屏">⛶ 全屏</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="preset-chips" id="term-presets">
+            <button data-cmd="fastfetch">🎨 fastfetch</button>
+            <button data-cmd="hwstat">📊 hwstat</button>
+            <button data-cmd="watch -n 1 hwstat">⏱ 持续监控 hwstat</button>
+            <button data-cmd="htop || top">📈 htop</button>
+            <button data-cmd="id && whoami && pwd">👑 验证 root 身份</button>
+            <button data-cmd="ip -c -br addr">🌐 彩色 IP</button>
+            <button data-cmd="iw dev wlan0 link">📶 Wi-Fi 详情</button>
+            <button data-cmd="df -h">💾 磁盘空间</button>
+            <button data-cmd="frd-charge-limit status">🔋 充电上限</button>
+            <button data-cmd="journalctl -f -n 25">📜 实时跟踪日志</button>
+          </div>
+
+          <div class="term-frame"><div id="term-host" class="term-host"></div></div>
+          <div class="mobile-term-keys" id="mobile-term-keys">
+            <button data-key="\u001b">ESC</button>
+            <button data-key="\t">TAB</button>
+            <button data-key="\u0003">^C</button>
+            <button data-key="\u001b[A">↑</button>
+            <button data-key="\u001b[B">↓</button>
+            <button data-key="\u001b[D">←</button>
+            <button data-key="\u001b[C">→</button>
+            <button data-key="/">/</button>
+            <button data-key="|">|</button>
+            <button data-key="~">~</button>
+          </div>
+        </div>
+
+        <div class="glass card">
+          <div class="card-head wrap-head">
+            <div>
+              <h3>Systemd / 内核日志检索</h3>
+              <p class="muted small">按服务单元或关键字快速过滤手机历史日志</p>
+            </div>
+            <div class="row gap-8 wrap">
+              <select id="log-unit-select" class="select-input">
+                <option value="all">全部日志</option>
+                <option value="kernel">内核 dmesg (kernel)</option>
+                <option value="frd-aliyun-relay.service">frd-aliyun-relay</option>
+                <option value="frd-campus-netkeeper.service">frd-campus-netkeeper</option>
+                <option value="frd-power-key-display.service">frd-power-key-display</option>
+                <option value="frd-touch-boost.service">frd-touch-boost</option>
+                <option value="frd-native-standard15.service">frd-native-standard15</option>
+                <option value="claude-window.service">claude-window</option>
+                <option value="frd-panel.service">frd-panel</option>
+                <option value="NetworkManager.service">NetworkManager</option>
+                <option value="ssh.service">ssh</option>
+              </select>
+              <input id="log-query-input" class="search-input sm" type="search" placeholder="关键字..." />
+              <button class="btn btn-cyan small" id="btn-fetch-logs">拉取</button>
+            </div>
+          </div>
+          <div id="journal-stream" class="journal-box mono"></div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <script src="/vendor/xterm.js"></script>
+  <script src="/vendor/addon-fit.js"></script>
+  <script src="/vendor/addon-web-links.js"></script>
+  <script src="/app.js"></script>
+</body>
+</html>

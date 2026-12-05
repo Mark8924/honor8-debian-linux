@@ -1,0 +1,70 @@
+--- a/clutter/clutter/clutter-stage.c
++++ b/clutter/clutter/clutter-stage.c
+@@ -179,6 +179,8 @@
+ static const CoglColor default_stage_color = { 255, 255, 255, 255 };
+ 
+ static void free_pointer_device_entry (PointerDeviceEntry *entry);
++static void cancel_stage_implicit_grabs (ClutterStage *stage);
++static void remove_all_actions_from_chain (PointerDeviceEntry *entry);
+ static void free_event_receiver (EventReceiver *receiver);
+ static void clutter_stage_update_view_perspective (ClutterStage *stage);
+ static void clutter_stage_set_viewport (ClutterStage *stage,
+@@ -1363,6 +1365,12 @@
+   ClutterStagePrivate *priv = clutter_stage_get_instance_private (stage);
+   ClutterContext *context;
+   ClutterStageManager *stage_manager;
++
++  /* No further input will be dispatched after the stage is disposed.
++   * Cancel live sequences while their receivers and actors still exist.
++   * This also covers a physical contact held across compositor exit.
++   */
++  cancel_stage_implicit_grabs (stage);
+ 
+   clutter_actor_hide (CLUTTER_ACTOR (object));
+ 
+@@ -3638,13 +3646,44 @@
+ static void
+ cleanup_implicit_grab (PointerDeviceEntry *entry)
+ {
+-  clutter_actor_set_implicitly_grabbed (entry->implicit_grab_actor, FALSE);
++  /* An actor may already have been unmapped during shutdown. */
++  if (entry->implicit_grab_actor)
++    clutter_actor_set_implicitly_grabbed (entry->implicit_grab_actor, FALSE);
+   entry->implicit_grab_actor = NULL;
+ 
+   g_array_remove_range (entry->event_emission_chain, 0,
+                         entry->event_emission_chain->len);
+ 
+   entry->press_count = 0;
++}
++
++
++static void
++cancel_stage_implicit_grabs (ClutterStage *stage)
++{
++  ClutterStagePrivate *priv = clutter_stage_get_instance_private (stage);
++  GHashTable *tables[] = { priv->pointer_devices, priv->touch_sequences };
++  unsigned int i;
++
++  for (i = 0; i < G_N_ELEMENTS (tables); i++)
++    {
++      GHashTableIter iter;
++      PointerDeviceEntry *entry;
++
++      g_hash_table_iter_init (&iter, tables[i]);
++      while (g_hash_table_iter_next (&iter, NULL, (gpointer *) &entry))
++        {
++          if (!entry->press_count)
++            continue;
++
++          /* Send the same action cancellation used on normal grab loss,
++           * then release the grab and receiver references. Do not emit
++           * crossing events while the stage is being destroyed.
++           */
++          remove_all_actions_from_chain (entry);
++          cleanup_implicit_grab (entry);
++        }
++    }
+ }
+ 
+ static void

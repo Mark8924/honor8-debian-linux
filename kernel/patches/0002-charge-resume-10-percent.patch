@@ -1,0 +1,39 @@
+--- a/drivers/huawei_platform/power/charger/charger_ap/huawei_charger.c
++++ b/drivers/huawei_platform/power/charger/charger_ap/huawei_charger.c
+@@ -2296,7 +2296,7 @@
+ 
+ #define CHARGE_END_MIN_PERCENT 50
+ #define CHARGE_END_STOCK_PERCENT 100
+-#define CHARGE_END_HYSTERESIS_PERCENT 5
++#define CHARGE_END_HYSTERESIS_PERCENT 10
+ 
+ static unsigned int charge_next_hold(unsigned int threshold,
+ 				     unsigned int held, int capacity)
+@@ -2982,6 +2982,7 @@
+ 	CHARGE_SYSFS_FIELD_RW(ichg_runningtest, ICHG_RUNNINGTEST),
+ 	CHARGE_SYSFS_FIELD_RW(enable_charger, ENABLE_CHARGER),
+ 	CHARGE_SYSFS_FIELD_RW(charge_control_end_threshold, CHARGE_END_THRESHOLD),
++	CHARGE_SYSFS_FIELD_RO(charge_control_hysteresis, CHARGE_HYSTERESIS),
+ 	CHARGE_SYSFS_FIELD_RW(limit_charging, LIMIT_CHARGING),
+ 	CHARGE_SYSFS_FIELD_RW(regulation_voltage, REGULATION_VOLTAGE),
+ 	CHARGE_SYSFS_FIELD_RW(shutdown_q4, BATFET_DISABLE),
+@@ -3126,6 +3127,9 @@
+ 	case CHARGE_SYSFS_CHARGE_END_THRESHOLD:
+ 		return snprintf(buf, PAGE_SIZE, "%u\n",
+ 				READ_ONCE(di->charge_end_threshold));
++	case CHARGE_SYSFS_CHARGE_HYSTERESIS:
++		return snprintf(buf, PAGE_SIZE, "%u\n",
++				(unsigned int)CHARGE_END_HYSTERESIS_PERCENT);
+ 	case CHARGE_SYSFS_ENABLE_CHARGER:
+ 		return snprintf(buf, PAGE_SIZE, "%u\n", di->sysfs_data.charge_enable);
+ 	case CHARGE_SYSFS_LIMIT_CHARGING:
+--- a/include/huawei_platform/power/huawei_charger.h
++++ b/include/huawei_platform/power/huawei_charger.h
+@@ -226,6 +226,7 @@
+ 	CHARGE_SYSFS_ADAPTOR_TEST,
+ 	CHARGE_SYSFS_ADAPTOR_VOLTAGE,
+ 	CHARGE_SYSFS_CHARGE_END_THRESHOLD,
++	CHARGE_SYSFS_CHARGE_HYSTERESIS,
+ };
+ enum charge_done_type {
+ 	CHARGE_DONE_NON = 0,

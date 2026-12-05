@@ -1,0 +1,343 @@
+--- a/drivers/huawei_platform/power/charger/charger_ap/huawei_charger.c
++++ b/drivers/huawei_platform/power/charger/charger_ap/huawei_charger.c
+@@ -127,8 +127,6 @@
+ #define WORK_DELAY_5000MS 5000
+ 
+ static int vbus_flag;
+-static int output_num;
+-static int detect_num;
+ static int switch_status_num;
+ static int fcp_vbus_lower_count;
+ 
+@@ -922,54 +920,6 @@
+ }
+ 
+ /**********************************************************
+-*  Function:       fcp_retry_pre_operate
+-*  Discription:    pre operate before retry fcp enable
+-*  Parameters:   di:charge_device_info,type : enum fcp_retry_operate_type
+-*  return value:  0: fcp pre operate success
+-*                     -1:fcp pre operate fail
+-**********************************************************/
+-
+-/*lint -save -e* */
+-static int fcp_retry_pre_operate(enum fcp_retry_operate_type type,
+-				 struct charge_device_info *di)
+-{
+-	int pg_state = 0, ret = -1;
+-	ret = di->ops->get_charge_state(&pg_state);
+-	if (ret < 0) {
+-		hwlog_err("get_charge_state fail!!ret = 0x%x\n", ret);
+-		return ret;
+-	}
+-	/*check status charger not power good state */
+-	if (pg_state & CHAGRE_STATE_NOT_PG) {
+-		hwlog_err("state is not power good \n");
+-		return -1;
+-	}
+-	switch (type) {
+-	case FCP_RETRY_OPERATE_RESET_ADAPTER:
+-		if (NULL != di->fcp_ops->fcp_adapter_reset) {
+-			hwlog_info("send fcp adapter reset cmd \n");
+-			ret = di->fcp_ops->fcp_adapter_reset();
+-		} else {
+-			ret = -1;
+-		}
+-		break;
+-	case FCP_RETRY_OPERATE_RESET_SWITCH:
+-		if (NULL != di->fcp_ops->switch_chip_reset) {
+-			hwlog_info(" switch_chip_reset \n");
+-			ret = di->fcp_ops->switch_chip_reset();
+-			msleep(2000);
+-		} else {
+-			ret = -1;
+-		}
+-		break;
+-	default:
+-		break;
+-	}
+-	return ret;
+-}
+-/*lint -restore*/
+-
+-/**********************************************************
+ *  Function:       fcp_start_charging
+ *  Description:    enter fcp charging mode
+ *  Parameters:   di:charge_device_info
+@@ -1033,7 +983,8 @@
+ 	if (di->fcp_ops->set_adapter_output_vol(&output_vol)) {
+ 		di->ops->chip_init();
+ 		hwlog_err("fcp set vol fail!\n");
+-		ret = di->fcp_ops->switch_chip_reset();
++		if (di->fcp_ops->switch_chip_reset)
++			di->fcp_ops->switch_chip_reset();
+ 		return 1;
+ 	}
+ 	hwlog_info("output vol = %d\n", output_vol);
+@@ -1213,7 +1164,7 @@
+ 		}
+ 	}
+ 
+-	di->ops->set_charge_enable(TRUE);
++	di->ops->set_charge_enable(!READ_ONCE(di->charge_hold_threshold));
+ 	hwlog_info("%s :  ok \n", __func__);
+ 	pd_charge_flag = true;
+ #endif
+@@ -1228,9 +1179,10 @@
+ **********************************************************/
+ static void fcp_charge_check(struct charge_device_info *di)
+ {
+-	int ret = 0, i = 0;
+-	/* if chip not support fcp, return */
+-	if (!di->ops->fcp_chip_init)
++	int ret;
++	enum fcp_check_stage_type stage;
++
++	if (!di->ops->fcp_chip_init || di->fcp_fallback_5v)
+ 		return;
+ 
+ 	if (cancel_work_flag) {
+@@ -1257,50 +1209,20 @@
+ 	if (FCP_STAGE_DEFAUTL == fcp_get_stage_status() ||
+ 		(FCP_STAGE_RESET_ADAPTOR == fcp_get_stage_status() && di->reset_adapter == FALSE)) {
+ 		ret = fcp_start_charging(di);
+-		for (i = 0; i < 3 && ret == 1; i++) {
+-			/* reset adapter and try again */
+-			if ((fcp_retry_pre_operate(FCP_RETRY_OPERATE_RESET_ADAPTER, di)) < 0) {
+-				hwlog_err("reset adapter failed \n");
+-				break;
+-			}
+-			ret = fcp_start_charging(di);
+-		}
+-		if (ret == 1) {
+-			/* reset fsa9688 chip and try again */
+-			if ((fcp_retry_pre_operate(FCP_RETRY_OPERATE_RESET_SWITCH, di)) == 0) {
+-				ret = fcp_start_charging(di);
+-			} else {
+-				hwlog_err
+-				    ("%s : fcp_retry_pre_operate failed \n", __func__);
+-			}
+-		}
+-
+-		if (ret == 1) {
+-			if (FCP_STAGE_ADAPTER_ENABLE == fcp_get_stage_status())
+-				output_num = output_num + 1;
+-			else
+-				output_num = 0;
+-
+-			if (VBUS_REPORT_NUM <= output_num) {
+-#ifdef CONFIG_DIRECT_CHARGER
+-				if (!is_direct_charge_failed())
+-#endif
+-					charger_dsm_report(ERROR_FCP_OUTPUT, NULL);
+-			}
+-			if (FCP_STAGE_ADAPTER_DETECT == fcp_get_stage_status())
+-				detect_num = detect_num + 1;
+-			else
+-				detect_num = 0;
+-
+-			if (VBUS_REPORT_NUM <= detect_num) {
+-				charger_dsm_report(ERROR_FCP_DETECT, NULL);
+-			}
+-			if(VBUS_REPORT_NUM > output_num && VBUS_REPORT_NUM > detect_num)
+-				fcp_set_stage_status(FCP_STAGE_DEFAUTL);
+-		}
+-
+-		hwlog_info("[%s]fcp stage  %s !!! \n", __func__,
+-			   fcp_check_stage[fcp_get_stage_status()]);
++		if (ret) {
++			stage = fcp_get_stage_status();
++			if (stage == FCP_STAGE_ADAPTER_ENABLE)
++				charger_dsm_report(ERROR_FCP_OUTPUT, NULL);
++			/*
++			 * Detection only requests 500 mA. The normal charge
++			 * worker will restore the source- and thermal-limited
++			 * current after a failed probe in this same pass.
++			 */
++			di->fcp_fallback_5v = true;
++			fcp_set_stage_status(FCP_STAGE_DEFAUTL);
++			set_fcp_charging_flag(FALSE);
++			hwlog_info("FCP unavailable; using standard charging until detach\n");
++		}
+ 	}
+ 
+ 	if(di->reset_adapter == TRUE
+@@ -1882,7 +1804,7 @@
+ 	}
+ 
+ 	old_state = di->ops->get_charge_enable_status();
+-	chg_en = state;
++	chg_en = state && !READ_ONCE(di->charge_hold_threshold);
+ 	di->ops->set_charge_enable(chg_en);
+ 
+ 	return old_state;
+@@ -2022,8 +1944,6 @@
+ 	di->pd_charge_current = 0;
+ #endif
+ 	charger_type_update = FALSE;
+-	output_num = 0;
+-	detect_num = 0;
+ 	vbus_flag = 0;
+ 	fcp_vbus_lower_count = 0;
+ 	if (di->ops->set_adc_conv_rate)
+@@ -2054,7 +1974,7 @@
+ 		}
+ 	}
+ 	stop_charging_core_config();
+-	/*flag must be clear after charge_work has been canceled */
++	/* flag must be clear after charge_work has been canceled */
+ 	fcp_set_stage_status(FCP_STAGE_DEFAUTL);
+ 	set_fcp_charging_flag(FALSE);
+ #ifdef CONFIG_DIRECT_CHARGER
+@@ -2374,6 +2294,43 @@
+ 	hisi_coul_charger_event_rcv(events);
+ }
+ 
++#define CHARGE_END_MIN_PERCENT 50
++#define CHARGE_END_STOCK_PERCENT 100
++#define CHARGE_END_HYSTERESIS_PERCENT 5
++
++static unsigned int charge_next_hold(unsigned int threshold,
++				     unsigned int held, int capacity)
++{
++	if (!threshold || threshold == CHARGE_END_STOCK_PERCENT)
++		return 0;
++	if (capacity < 0 || capacity > CHARGE_END_STOCK_PERCENT)
++		return held == threshold ? held : 0;
++	if (capacity >= (int)threshold)
++		return threshold;
++	if (held == threshold &&
++	    capacity > (int)threshold - CHARGE_END_HYSTERESIS_PERCENT)
++		return held;
++	return 0;
++}
++
++static void charge_update_capacity_hold(struct charge_device_info *di)
++{
++	unsigned int threshold = READ_ONCE(di->charge_end_threshold);
++	unsigned int held = READ_ONCE(di->charge_hold_threshold);
++	unsigned int next;
++	int capacity = -1;
++
++	if (threshold && threshold < CHARGE_END_STOCK_PERCENT &&
++	    is_hisi_battery_exist())
++		capacity = hisi_battery_capacity();
++	next = charge_next_hold(threshold, held, capacity);
++	if (next != held) {
++		WRITE_ONCE(di->charge_hold_threshold, next);
++		hwlog_info("charge threshold %u%%, capacity %d%%, hold %u\n",
++			   threshold, capacity, !!next);
++	}
++}
++
+ /**********************************************************
+ *  Function:       charge_turn_on_charging
+ *  Description:    turn on charging, set input and charge currrent /CV termminal voltage / charge enable
+@@ -2430,6 +2387,8 @@
+ 	}
+ 	/*enable/disable charge */
+ 	di->charge_enable &= di->sysfs_data.charge_enable;
++	if (READ_ONCE(di->charge_hold_threshold))
++		di->charge_enable = FALSE;
+ 	ret = di->ops->set_charge_enable(di->charge_enable);
+ 	if ( !di->sysfs_data.charge_enable ) {
+ 		hwlog_info("Disable flags: sysnode = %d, isc = %d",
+@@ -2515,6 +2474,7 @@
+ 	struct charge_device_info *di =
+ 	    container_of(work, struct charge_device_info, charge_work.work);
+ 	charge_kick_watchdog(di);
++	charge_update_capacity_hold(di);
+ #ifdef CONFIG_DIRECT_CHARGER
+ 	if (NOT_IN_SCP_CHARGING_STAGE == is_in_scp_charging_stage())
+ 	{
+@@ -2527,7 +2487,8 @@
+ #endif
+ 		}
+ #ifdef CONFIG_DIRECT_CHARGER
+-		if (di->charger_type == CHARGER_TYPE_STANDARD)
++		if (di->charger_type == CHARGER_TYPE_STANDARD &&
++		    !READ_ONCE(di->charge_hold_threshold))
+ 		{
+ 			direct_charge_check();
+ 		}
+@@ -2600,6 +2561,8 @@
+ 	case CHARGER_REMOVED:
+ 		hwlog_info("case = USB_EVENT_NONE-> \n");
+ 		charge_stop_charging(di);
++		/* The previous charge worker has drained on this detach. */
++		di->fcp_fallback_5v = false;
+ 		break;
+ 	case USB_EVENT_OTG_ID:
+ 		hwlog_info("case = USB_EVENT_OTG_ID-> \n");
+@@ -3019,6 +2982,7 @@
+ 	CHARGE_SYSFS_FIELD_RW(iin_runningtest, IIN_RUNNINGTEST),
+ 	CHARGE_SYSFS_FIELD_RW(ichg_runningtest, ICHG_RUNNINGTEST),
+ 	CHARGE_SYSFS_FIELD_RW(enable_charger, ENABLE_CHARGER),
++	CHARGE_SYSFS_FIELD_RW(charge_control_end_threshold, CHARGE_END_THRESHOLD),
+ 	CHARGE_SYSFS_FIELD_RW(limit_charging, LIMIT_CHARGING),
+ 	CHARGE_SYSFS_FIELD_RW(regulation_voltage, REGULATION_VOLTAGE),
+ 	CHARGE_SYSFS_FIELD_RW(shutdown_q4, BATFET_DISABLE),
+@@ -3158,6 +3122,9 @@
+ 		return snprintf(buf, PAGE_SIZE, "%u\n", di->sysfs_data.iin_rt);
+ 	case CHARGE_SYSFS_ICHG_RUNNINGTEST:
+ 		return snprintf(buf, PAGE_SIZE, "%u\n", di->sysfs_data.ichg_rt);
++	case CHARGE_SYSFS_CHARGE_END_THRESHOLD:
++		return snprintf(buf, PAGE_SIZE, "%u\n",
++				READ_ONCE(di->charge_end_threshold));
+ 	case CHARGE_SYSFS_ENABLE_CHARGER:
+ 		return snprintf(buf, PAGE_SIZE, "%u\n", di->sysfs_data.charge_enable);
+ 	case CHARGE_SYSFS_LIMIT_CHARGING:
+@@ -3471,6 +3438,13 @@
+ 		hwlog_info("RUNNINGTEST set charge current = %d\n",
+ 			   di->sysfs_data.ichg_rt);
+ 		break;
++	case CHARGE_SYSFS_CHARGE_END_THRESHOLD:
++		if (kstrtol(buf, 10, &val) ||
++		    (val && (val < CHARGE_END_MIN_PERCENT ||
++			     val > CHARGE_END_STOCK_PERCENT)))
++			return -EINVAL;
++		WRITE_ONCE(di->charge_end_threshold, (unsigned int)val);
++		break;
+ 	case CHARGE_SYSFS_ENABLE_CHARGER:
+ 		if ((strict_strtol(buf, 10, &val) < 0) || (val < 0) || (val > 1))
+ 			return -EINVAL;
+@@ -3486,7 +3460,8 @@
+ 			hwlog_err("battery temp is %d, abandon enable_charge.\n", batt_temp);
+ 			break;
+ 		}
+-		if (di->sysfs_data.charge_enable)
++		if (di->sysfs_data.charge_enable &&
++		    !READ_ONCE(di->charge_hold_threshold))
+ 			events = VCHRG_START_CHARGING_EVENT;
+ 		else
+ 			events = VCHRG_NOT_CHARGING_EVENT;
+@@ -3498,7 +3473,8 @@
+ 		else
+ 		{
+ #endif
+-			di->ops->set_charge_enable(di->sysfs_data.charge_enable);
++			di->ops->set_charge_enable(di->sysfs_data.charge_enable &&
++					    !READ_ONCE(di->charge_hold_threshold));
+ 			hisi_coul_charger_event_rcv(events);
+ 			hwlog_info("RUNNINGTEST set charge enable = %d\n", di->sysfs_data.charge_enable);
+ #ifdef CONFIG_DIRECT_CHARGER
+--- a/include/huawei_platform/power/huawei_charger.h
++++ b/include/huawei_platform/power/huawei_charger.h
+@@ -225,6 +225,7 @@
+ 	CHARGE_SYSFS_DBC_CHARGE_DONE,
+ 	CHARGE_SYSFS_ADAPTOR_TEST,
+ 	CHARGE_SYSFS_ADAPTOR_VOLTAGE,
++	CHARGE_SYSFS_CHARGE_END_THRESHOLD,
+ };
+ enum charge_done_type {
+ 	CHARGE_DONE_NON = 0,
+@@ -446,6 +447,9 @@
+ 	struct fcp_adapter_device_ops *fcp_ops;
+ 	struct charge_core_data *core_data;
+ 	struct charge_sysfs_data sysfs_data;
++	unsigned int charge_end_threshold;
++	unsigned int charge_hold_threshold;
++	bool fcp_fallback_5v;
+ 	struct hrtimer timer;
+ #ifdef CONFIG_TCPC_CLASS
+ 	struct notifier_block tcpc_nb;

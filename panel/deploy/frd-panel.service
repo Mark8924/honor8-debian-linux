@@ -1,0 +1,20 @@
+[Unit]
+Description=Honor 8 (FRD-Linux) Real-Time Telemetry & Control Panel
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 -B /opt/frd-panel/app.py
+WorkingDirectory=/opt/frd-panel
+Environment=FRD_PANEL_HOST=0.0.0.0
+Environment=FRD_PANEL_PORT=8899
+Environment=FRD_PANEL_TOKEN_FILE=/etc/frd-panel/token
+Environment=FRD_PANEL_WEB_DIR=/opt/frd-panel/web
+Restart=on-failure
+RestartSec=3
+KillMode=control-group
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

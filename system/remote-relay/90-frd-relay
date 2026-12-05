@@ -1,0 +1,6 @@
+#!/bin/sh
+case "${2-}" in
+    up|down|dhcp4-change|vpn-up|vpn-down|connectivity-change)
+        systemctl --no-block reload frd-aliyun-relay.service >/dev/null 2>&1 || :
+        ;;
+esac

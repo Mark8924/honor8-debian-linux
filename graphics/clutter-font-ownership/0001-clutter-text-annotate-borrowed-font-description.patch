@@ -1,0 +1,11 @@
+--- a/clutter/clutter/pango/clutter-text.c
++++ b/clutter/clutter/pango/clutter-text.c
+@@ -5018,7 +5018,7 @@
+  *
+  * Retrieves the [struct@Pango.FontDescription] used by @self
+  *
+- * Return value: a #PangoFontDescription. The returned value is owned
++ * Returns: (transfer none): a #PangoFontDescription. The returned value is owned
+  *   by the #ClutterText actor and it should not be modified or freed
+  */
+ PangoFontDescription *

@@ -1,0 +1,22 @@
+[Unit]
+Description=Honor 8 touchscreen interaction frequency boost
+Wants=frd-cpufreq.service
+After=systemd-udev-trigger.service frd-cpufreq.service
+
+[Service]
+Type=exec
+ExecStart=/usr/bin/python3 -I -S -B /usr/local/libexec/frd-touch-boost.py
+ExecStopPost=/usr/bin/python3 -I -S -B /usr/local/libexec/frd-touch-boost.py --reset
+Restart=on-failure
+RestartSec=3s
+RuntimeDirectory=frd-touch-boost
+RuntimeDirectoryMode=0700
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=full
+ProtectHome=yes
+PrivateTmp=yes
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

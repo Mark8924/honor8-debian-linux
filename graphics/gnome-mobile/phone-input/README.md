@@ -1,0 +1,9 @@
+# Accepted phone UI source set
+
+This is a review/reproduction source archive, not a generic installer or flashable image. All formal overlay bytes match installed R23; observer contains the safe correction and does not read boxed font descriptions. Do not redeploy earlier R22/R23 observer archives: those contained a getter whose erroneous transfer-full metadata could free an actor-owned font. The separate Clutter metadata correction fixes that general API ownership annotation.
+
+User accepted app grid icons and complete multiline labels, Chinese input, normal keyboard size and typing with no bounce. The bottom Dock stays unchanged. Actual 15-second numeric sampling: 60 samples, keyboard269 logical pixels, candidate row68, key grid201, translation-269; no hide animation. System language zh_CN.UTF-8; English XDG directory names preserved by user choice. Lowercase is default, explicit uppercase fields and manual Shift/Caps remain. Top-panel accessibility entry is hidden without disabling keyboard/accessibility functions; Chinese/English indicator does not ellipsize.
+
+The final candidate-row size vfunc is read-only. Theme measurements run in bounded idle or before show, use current theme/font metrics plus leading, coalesce updates and remove the idle on destruction. Intrinsic minimum is retained for small/rotated views; no CSS scale or touch-coordinate hack. Framework locale changes preserve validated LANG and only resolve the standard Debian locale alias.
+
+Formal guard pins all four resources, complete installed Shell ELF, metadata and manifest. Deployment must update the existing project baseline/provider/cache receipts coherently; copying one resource alone is insufficient. This archive deliberately excludes actual device BINDING, process logs, screenshots, network credentials, NV and private dumps.

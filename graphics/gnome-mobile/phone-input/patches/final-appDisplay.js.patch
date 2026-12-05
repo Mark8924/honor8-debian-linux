@@ -1,0 +1,72 @@
+--- upstream/appDisplay.js
++++ final/appDisplay.js
+@@ -652,7 +652,16 @@
+     }
+ 
+     _createGrid() {
+-        return new AppGrid({allow_incomplete_pages: true});
++        // Phone app pages use touch-sized icons, independent of the Dash.
++        const grid = new AppGrid({
++            allow_incomplete_pages: true,
++        });
++        grid.layout_manager.fixed_icon_size = 64;
++        grid.setGridModes([
++            {rows: 4, columns: 3},
++            {rows: 2, columns: 5},
++        ]);
++        return grid;
+     }
+ 
+     _onScroll(actor, event) {
+@@ -1917,28 +1926,13 @@
+         if (!this._expandTitleOnHover || !this.icon.label)
+             return;
+ 
+-        const {label} = this.icon;
+-        const {clutterText} = label;
+-        const layout = clutterText.get_layout();
+-        if (!layout.is_wrapped() && !layout.is_ellipsized())
+-            return;
+-
+-        label.remove_transition('allocation');
+-
+-        const id = label.connect('notify::allocation', () => {
+-            label.restore_easing_state();
+-            label.disconnect(id);
+-        });
+-
+-        const expand = this._forcedHighlight || this.hover || this.has_key_focus();
+-        label.save_easing_state();
+-        label.set_easing_duration(expand
+-            ? APP_ICON_TITLE_EXPAND_TIME
+-            : APP_ICON_TITLE_COLLAPSE_TIME);
+-        clutterText.set({
+-            line_wrap: expand,
+-            line_wrap_mode: expand ? Pango.WrapMode.WORD_CHAR : Pango.WrapMode.NONE,
+-            ellipsize: expand ? Pango.EllipsizeMode.NONE : Pango.EllipsizeMode.END,
++        // Touch users have no hover. Keep complete app/folder titles wrapped
++        // at all times; Dash icons have no label and remain unchanged.
++        this.icon.label.clutter_text.set({
++            line_wrap: true,
++            line_wrap_mode: Pango.WrapMode.WORD_CHAR,
++            ellipsize: Pango.EllipsizeMode.NONE,
++            line_alignment: Pango.Alignment.CENTER,
+         });
+     }
+ 
+@@ -2330,6 +2324,7 @@
+         });
+         this.set_child(this.icon);
+         this.label_actor = this.icon.label;
++        this._updateMultiline();
+ 
+         this.view = new FolderView(this._folder, id, parentView);
+ 
+@@ -2973,6 +2968,7 @@
+         this._iconContainer.add_child(this._dot);
+ 
+         this.label_actor = this.icon.label;
++        this._updateMultiline();
+ 
+         this.connect('popup-menu', this._onKeyboardPopupMenu.bind(this));
+ 

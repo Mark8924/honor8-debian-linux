@@ -1,0 +1,22 @@
+--- upstream/status-keyboard.js
++++ final/status-keyboard.js
+@@ -4,6 +4,7 @@
+ import GObject from 'gi://GObject';
+ import IBus from 'gi://IBus';
+ import Meta from 'gi://Meta';
++import Pango from 'gi://Pango';
+ import Shell from 'gi://Shell';
+ import St from 'gi://St';
+ import * as Gettext from 'gettext';
+@@ -944,6 +945,11 @@
+                 visible: false,
+             });
+ 
++            // A one-character CJK input-mode label can be wider than the
++            // ellipsis minimum. Reserve its real width instead of rendering
++            // the current engine as an uninformative ellipsis in the panel.
++            indicatorLabel.clutter_text.ellipsize = Pango.EllipsizeMode.NONE;
++
+             this._menuItems[i] = menuItem;
+             this._indicatorLabels[i] = indicatorLabel;
+             is.connect('changed', () => {

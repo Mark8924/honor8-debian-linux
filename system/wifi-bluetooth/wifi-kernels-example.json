@@ -1,0 +1,23 @@
+{
+  "schema_version": 1,
+  "kernels": [
+    {
+      "id": "frd24-dss-frame-pacing",
+      "kernel_release": "4.4.23-frd24",
+      "uname_version": "#24 SMP PREEMPT Wed Nov 18 18:09:21 UTC 2026",
+      "compile_identity": "(frd@frd-builder)",
+      "modules": [
+        {
+          "name": "dev_wifi",
+          "path": "/usr/lib/modules/4.4.23-frd24/extra/dev_wifi.ko",
+          "sha256": "759647ceb2ffc11fbb0782955867f84b2d65533fbe05a1d456640d21e956d018"
+        },
+        {
+          "name": "bcmdhd",
+          "path": "/usr/lib/modules/4.4.23-frd24/extra/bcmdhd.ko",
+          "sha256": "d286a5d1f509a138ca6024a0e96efb0aba808e094821f57c4d85bc92c2310f59"
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,513 @@
+--- a/drivers/gpu/drm/frd/frd_dss_drv.c
++++ b/drivers/gpu/drm/frd/frd_dss_drv.c
+@@ -25,6 +25,10 @@
+ static bool takeover;
+ module_param(takeover, bool, 0600);
+ MODULE_PARM_DESC(takeover, "Explicit exclusive DSS ownership on next DRM master acquisition; default off");
++static unsigned int active_start_flips;
++static unsigned int te_fallback_flips;
++module_param_named(active_start_flips, active_start_flips, uint, 0444);
++module_param_named(te_fallback_flips, te_fallback_flips, uint, 0444);
+ 
+ struct frd_gem {
+     struct drm_gem_object base;
+@@ -52,8 +56,9 @@
+     struct mutex submit_lock;
+     struct drm_pending_vblank_event *event;
+     struct drm_file *master_file, *pending_file;
+-    u32 target_sequence;
+-    bool pending, submitted, acquired;
++    struct frd_dss_submission submission;
++    u32 seen_te, latched_cookie;
++    bool pending, submitted, acquired, seen_vblank;
+ };
+ static struct platform_device *frd_platform;
+ static struct drm_device *frd_device;
+@@ -445,7 +450,8 @@
+     return ret;
+ }
+ 
+-static int frd_submit(struct frd_drm *frd, struct drm_framebuffer *base, u32 *sequence)
++static int frd_submit(struct frd_drm *frd, struct drm_framebuffer *base,
++                      struct frd_dss_submission *submission)
+ {
+     struct frd_fb *fb = container_of(base, struct frd_fb, base);
+     struct frd_gem *bo = container_of(fb->obj, struct frd_gem, base);
+@@ -459,7 +465,7 @@
+     ret = frd_prepare_copy(fb->obj, &completion);
+     if (ret) return ret;
+     ret = frd_dss_present(frd, bo->vaddr + base->offsets[0], base->pitches[0],
+-                           base->width, base->height, sequence);
++                           base->width, base->height, submission);
+     frd_fb_cpu_end(fb->obj);
+     if (ret) completion->status = ret;
+     fence_signal(completion);
+@@ -479,12 +485,12 @@
+                         unsigned int color, struct drm_clip_rect *clips, unsigned int count)
+ {
+     struct frd_drm *frd = base->dev->dev_private;
+-    u32 sequence;
++    struct frd_dss_submission submission;
+     int ret = 0;
+     if (flags) return -EINVAL;
+     mutex_lock(&frd->submit_lock);
+     if (frd->pending) ret = -EBUSY;
+-    else if (frd->crtc.primary->fb == base) ret = frd_submit(frd, base, &sequence);
++    else if (frd->crtc.primary->fb == base) ret = frd_submit(frd, base, &submission);
+     mutex_unlock(&frd->submit_lock);
+     return ret;
+ }
+@@ -516,18 +522,49 @@
+ }
+ static const struct drm_mode_config_funcs frd_mode_config_funcs = { .fb_create = frd_fb_create };
+ 
+-static void frd_vblank(void *owner, u32 sequence)
++/* event_lock serializes IRQ completion with submission publication and
++ * cancellation. Report the hardware TE timestamp even when active-start
++ * happened in a separate IRQ. Exactly one path returns the vblank reference. */
++static bool frd_complete_flip(struct frd_drm *frd)
++{
++    struct frd_dss_submission *s = &frd->submission;
++    bool fallback, latched;
++
++    if (!frd->pending || !frd->submitted || !frd->seen_vblank)
++        return false;
++    latched = frd_dss_early_flip(s, frd->seen_te, frd->latched_cookie);
++    fallback = frd_dss_te_reached(frd->seen_te, s->fallback_te);
++    if (!latched && !fallback)
++        return false;
++    if (fallback)
++        te_fallback_flips++;
++    else
++        active_start_flips++;
++    if (frd->event)
++        drm_send_vblank_event(frd->dev, 0, frd->event);
++    frd->event = NULL;
++    frd->pending_file = NULL;
++    frd->pending = false;
++    frd->submitted = false;
++    return true;
++}
++
++static void frd_display_irq(void *owner, u32 sequence, u32 cookie, bool te)
+ {
+     struct frd_drm *frd = owner;
+     unsigned long flags;
+-    bool completed = false;
+-    drm_handle_vblank(frd->dev, 0);
++    bool completed;
++
++    if (te && !drm_handle_vblank(frd->dev, 0))
++        return;
+     spin_lock_irqsave(&frd->dev->event_lock, flags);
+-    if (frd->pending && frd->submitted && frd_sequence_reached(sequence, frd->target_sequence)) {
+-        if (frd->event) drm_send_vblank_event(frd->dev, 0, frd->event);
+-        frd->event = NULL; frd->pending_file = NULL; frd->pending = false; frd->submitted = false;
+-        completed = true;
++    if (te) {
++        frd->seen_vblank = true;
++        frd->seen_te = sequence;
++    } else {
++        frd->latched_cookie = cookie;
+     }
++    completed = frd_complete_flip(frd);
+     spin_unlock_irqrestore(&frd->dev->event_lock, flags);
+     if (completed) drm_vblank_put(frd->dev, 0);
+ }
+@@ -541,7 +578,8 @@
+ {
+     struct frd_drm *frd = crtc->dev->dev_private;
+     unsigned long irqflags;
+-    u32 sequence;
++    struct frd_dss_submission submission;
++    bool completed;
+     int ret;
+     if (flags & DRM_MODE_PAGE_FLIP_ASYNC) return -EINVAL;
+     mutex_lock(&frd->submit_lock);
+@@ -550,14 +588,18 @@
+     if (event) event->base.pid = current->pid;
+     frd->pending = true; frd->submitted = false; frd->event = event;
+     frd->pending_file = frd->master_file;
++    frd->latched_cookie = 0;
+     spin_unlock_irqrestore(&crtc->dev->event_lock, irqflags);
+     ret = drm_vblank_get(crtc->dev, 0); if (ret) goto clear;
+-    ret = frd_submit(frd, fb, &sequence);
++    ret = frd_submit(frd, fb, &submission);
+     if (ret) { drm_vblank_put(crtc->dev, 0); goto clear; }
+     spin_lock_irqsave(&crtc->dev->event_lock, irqflags);
+-    frd->target_sequence = sequence + 1;
++    frd->submission = submission;
+     frd->submitted = true;
++    completed = frd_complete_flip(frd);
+     spin_unlock_irqrestore(&crtc->dev->event_lock, irqflags);
++    if (completed)
++        drm_vblank_put(frd->dev, 0);
+     goto out;
+ clear:
+     spin_lock_irqsave(&crtc->dev->event_lock, irqflags);
+@@ -592,7 +634,7 @@
+     struct frd_drm *frd = dev->dev_private;
+     int ret;
+     if (!takeover) { frd->master_file = file; return 0; } /* Discovery only. */
+-    ret = frd_dss_acquire(frd, frd_vblank);
++    ret = frd_dss_acquire(frd, frd_display_irq);
+     if (!ret) { frd->master_file = file; frd->acquired = true; drm_vblank_on(dev, 0); }
+     return ret;
+ }
+@@ -626,12 +668,12 @@
+ static int frd_mode_base(struct drm_crtc *crtc, int x, int y, struct drm_framebuffer *old)
+ {
+     struct frd_drm *frd = crtc->dev->dev_private;
+-    u32 sequence;
++    struct frd_dss_submission submission;
+     int ret;
+     if (x || y || !crtc->primary->fb) return -EINVAL;
+     mutex_lock(&frd->submit_lock);
+     if (frd->pending) ret = -EBUSY;
+-    else ret = frd_submit(frd, crtc->primary->fb, &sequence);
++    else ret = frd_submit(frd, crtc->primary->fb, &submission);
+     mutex_unlock(&frd->submit_lock);
+     return ret;
+ }
+--- a/drivers/video/fbdev/hisi/dss/hisi_fb_drm_bridge.c
++++ b/drivers/video/fbdev/hisi/dss/hisi_fb_drm_bridge.c
+@@ -9,7 +9,8 @@
+ #include "hisi_fb.h"
+ #include "hisi_overlay_utils.h"
+ #include <linux/frd_dss_checked.h>
+-int hisi_overlay_pan_display_strict(struct hisi_fb_data_type *hisifd);
++int hisi_overlay_pan_display_strict(struct hisi_fb_data_type *hisifd,
++                                    struct frd_dss_submission *submission);
+ 
+ static DEFINE_MUTEX(frd_dss_lock);
+ static void *frd_owner;
+@@ -20,7 +21,12 @@
+  */
+ static u32 frd_aux_query_refs;
+ static atomic_t frd_irq_sequence = ATOMIC_INIT(0);
+-struct frd_dss_listener { void *owner; void (*notify)(void *, u32); };
++static u32 frd_frame_cookie;
++static u32 frd_armed_cookie;
++struct frd_dss_listener {
++    void *owner;
++    void (*notify)(void *, u32, u32, bool);
++};
+ static struct frd_dss_listener listener_storage;
+ static struct frd_dss_listener __rcu *frd_listener;
+ 
+@@ -177,12 +183,12 @@
+         (void)frd_dss_aux_idle(aux, ticket);
+ }
+ 
+-int frd_dss_acquire(void *owner, void (*vblank)(void *, u32))
++int frd_dss_acquire(void *owner, void (*notify)(void *, u32, u32, bool))
+ {
+     struct hisi_fb_data_type *fd = primary();
+     struct fb_info *info;
+     int i, ret;
+-    if (!owner || !vblank || !fd || !fd->fbi || g_fake_lcd_flag) return -EINVAL;
++    if (!owner || !notify || !fd || !fd->fbi || g_fake_lcd_flag) return -EINVAL;
+     ret = lock_vendor_fbs(); if (ret) return ret;
+     mutex_lock(&frd_dss_lock);
+     if (frd_owner) { ret = -EBUSY; goto out; }
+@@ -220,7 +226,7 @@
+         ret = -EINVAL; goto close;
+     }
+     WRITE_ONCE(frd_owner, owner);
+-    listener_storage.owner = owner; listener_storage.notify = vblank;
++    listener_storage.owner = owner; listener_storage.notify = notify;
+     rcu_assign_pointer(frd_listener, &listener_storage);
+     /* Balance exactly once on release; normal per-submit deactivate must not
+      * gate real TE/vsync while KMS holds an active display lease. */
+@@ -242,6 +248,7 @@
+     if (!fd || lock_vendor_fbs()) return;
+     mutex_lock(&frd_dss_lock);
+     if (frd_owner != owner) goto out;
++    smp_store_release(&frd_armed_cookie, 0);
+     RCU_INIT_POINTER(frd_listener, NULL);
+     synchronize_rcu();
+     hisifb_set_vsync_activate_state(fd, false);
+@@ -267,7 +274,10 @@
+     mutex_lock(&frd_dss_lock);
+     if (frd_owner != owner) { ret = -EACCES; goto out; }
+     ret = fb_blank(info, enabled ? FB_BLANK_UNBLANK : FB_BLANK_POWERDOWN);
+-    if (!ret && enabled) hisifb_activate_vsync(fd);
++    if (!ret && enabled)
++        hisifb_activate_vsync(fd);
++    else if (!enabled)
++        smp_store_release(&frd_armed_cookie, 0);
+ out:
+     mutex_unlock(&frd_dss_lock);
+     unlock_fb_info(info);
+@@ -276,7 +286,7 @@
+ EXPORT_SYMBOL_GPL(frd_dss_power);
+ 
+ int frd_dss_present(void *owner, const void *pixels, u32 stride,
+-                    u32 width, u32 height, u32 *submitted_sequence)
++                    u32 width, u32 height, struct frd_dss_submission *submission)
+ {
+     struct hisi_fb_data_type *fd = primary();
+     struct fb_info *info;
+@@ -286,7 +296,7 @@
+     mutex_lock(&frd_dss_lock);
+     if (!fd || frd_owner != owner) goto out;
+     info = fd->fbi;
+-    if (!pixels || !submitted_sequence || width != info->var.xres || height != info->var.yres ||
++    if (!pixels || !submission || width != info->var.xres || height != info->var.yres ||
+         (u64)width * 4 > stride || !info->screen_base ||
+         !frd_checked_two_scanouts(width, height, info->fix.line_length,
+                                   info->fix.smem_len, info->var.yres_virtual)) { ret = -EINVAL; goto out; }
+@@ -302,16 +312,18 @@
+     }
+     page = ((old_y / height) + 1) % 2;
+     destination = info->screen_base + (size_t)page * info->fix.line_length * height;
+-    for (row = 0; row < height; ++row)
+-        memcpy_toio(destination + (size_t)row * info->fix.line_length,
+-                    pixels + (size_t)row * stride, width * 4);
++    if (stride == width * 4 && info->fix.line_length == stride)
++        memcpy_toio(destination, pixels, (size_t)stride * height);
++    else
++        for (row = 0; row < height; ++row)
++            memcpy_toio(destination + (size_t)row * info->fix.line_length,
++                        pixels + (size_t)row * stride, width * 4);
+     wmb();
+     info->var.xoffset = 0; info->var.yoffset = page * height;
+     /* fbops->fb_pan_display swallows this function's errors in this BSP.
+      * Call the actual DSS submission function and propagate its real result. */
+-    ret = hisi_overlay_pan_display_strict(fd);
++    ret = hisi_overlay_pan_display_strict(fd, submission);
+     if (ret) info->var.yoffset = old_y;
+-    else *submitted_sequence = frd_dss_sequence();
+ blank_out:
+     up(&fd->blank_sem);
+     /* Match the real fb-pan/ONLINE first-frame notification: only after a
+@@ -322,7 +334,55 @@
+     return ret;
+ }
+ EXPORT_SYMBOL_GPL(frd_dss_present);
++
++/* Exclusive primary submit holds frd_dss_lock and blank_sem. A stopped
++ * command-panel LDI with no latched start interrupt is the only case in
++ * which the next active-start IRQ can identify this single-frame trigger. */
++void frd_dss_trigger_frame(struct hisi_fb_data_type *fd,
++                           struct frd_dss_submission *submission)
++{
++    u32 cookie = 0;
+ 
++    lockdep_assert_held(&frd_dss_lock);
++    if (is_mipi_cmd_panel(fd) && !fd->frame_update_flag &&
++        fd->secure_ctrl.secure_status == DSS_SEC_IDLE &&
++        fd->secure_ctrl.secure_event == DSS_SEC_IDLE &&
++        !(inp32(fd->dss_base + DSS_LDI0_OFFSET + LDI_CTRL) & BIT(0)) &&
++        !(inp32(fd->dss_base + GLB_GLB_CPU_ITF0_INTS) & BIT_VACTIVE0_START)) {
++        if (++frd_frame_cookie == 0)
++            ++frd_frame_cookie;
++        cookie = frd_frame_cookie;
++    }
++    submission->cookie = cookie;
++    submission->earliest_te = frd_dss_sequence() + 1;
++    smp_store_release(&frd_armed_cookie, cookie);
++    single_frame_update(fd);
++    submission->fallback_te = frd_dss_sequence() + 1;
++}
++
++/* The ISR snapshots this before reading the interrupt status. An already
++ * running handler cannot associate its old status with a later submission. */
++u32 frd_dss_vactive_cookie(struct hisi_fb_data_type *fd)
++{
++    if (fd->index != PRIMARY_PANEL_IDX)
++        return 0;
++    return smp_load_acquire(&frd_armed_cookie);
++}
++
++void frd_dss_vactive_notify(struct hisi_fb_data_type *fd, u32 cookie)
++{
++    struct frd_dss_listener *listener;
++
++    if (!cookie || fd->index != PRIMARY_PANEL_IDX ||
++        cmpxchg(&frd_armed_cookie, cookie, 0) != cookie)
++        return;
++    rcu_read_lock();
++    listener = rcu_dereference(frd_listener);
++    if (listener)
++        listener->notify(listener->owner, 0, cookie, false);
++    rcu_read_unlock();
++}
++
+ void frd_dss_vsync_notify(struct hisi_fb_data_type *fd)
+ {
+     struct frd_dss_listener *listener;
+@@ -331,6 +391,6 @@
+     sequence = (u32)atomic_inc_return(&frd_irq_sequence);
+     rcu_read_lock();
+     listener = rcu_dereference(frd_listener);
+-    if (listener) listener->notify(listener->owner, sequence);
++    if (listener) listener->notify(listener->owner, sequence, 0, true);
+     rcu_read_unlock();
+ }
+--- a/drivers/video/fbdev/hisi/dss/hisi_fb_isr.c
++++ b/drivers/video/fbdev/hisi/dss/hisi_fb_isr.c
+@@ -11,6 +11,7 @@
+ *
+ */
+ 
++#include <linux/frd_dss_bridge.h>
+ #include "hisi_fb.h"
+ #include "hisi_overlay_utils.h"
+ 
+@@ -73,6 +74,7 @@
+ 	uint32_t isr_s2_smmu = 0;
+ 	uint32_t mask = 0;
+ 	uint32_t isr_te_vsync = 0;
++	u32 frd_cookie;
+ 	uint32_t temp = 0;
+ 	struct timeval tv;
+ 	struct hisifb_secure *secure_ctrl = NULL;
+@@ -86,6 +88,7 @@
+ 	secure_ctrl = &(hisifd->secure_ctrl);
+ 	dss_module = &(hisifd->dss_module);
+ 
++	frd_cookie = frd_dss_vactive_cookie(hisifd);
+ 	isr_s1 = inp32(hisifd->dss_base + GLB_CPU_PDP_INTS);
+ 	isr_s2 = inp32(hisifd->dss_base + GLB_GLB_CPU_ITF0_INTS);
+ 	isr_s2_dpp = inp32(hisifd->dss_base + GLB_GLB_DPP_INTS);
+@@ -145,6 +148,11 @@
+ 			HISI_FB_INFO("isr_te_vsync:frame_no = %d,isr_s2 = 0x%x\n", hisifd->ov_req.frame_no, isr_s2);
+ 		}
+ 	}
++
++	/* Count a coalesced TE first so the flip carries this frame's
++	 * vblank timestamp. A start reported with an underflow proves nothing. */
++	if ((isr_s2 & (BIT_VACTIVE0_START | BIT_LDI_UNFLOW)) == BIT_VACTIVE0_START)
++		frd_dss_vactive_notify(hisifd, frd_cookie);
+ 
+ 	if (isr_s2 & BIT_LDI_UNFLOW) {
+ 		mask = inp32(hisifd->dss_base + GLB_GLB_CPU_ITF0_INT_MSK);
+--- a/drivers/video/fbdev/hisi/dss/hisi_overlay_online.c
++++ b/drivers/video/fbdev/hisi/dss/hisi_overlay_online.c
+@@ -133,7 +133,8 @@
+ 	return 0;
+ }
+ 
+-static int hisi_overlay_pan_display_common(struct hisi_fb_data_type *hisifd, bool strict)
++static int hisi_overlay_pan_display_common(struct hisi_fb_data_type *hisifd,
++					  struct frd_dss_submission *submission)
+ {
+ 	int ret = 0;
+ 	struct fb_info *fbi = NULL;
+@@ -171,12 +172,12 @@
+ 
+ 	if (!hisifd->panel_power_on) {
+ 		HISI_FB_INFO("fb%d, panel is power off!", hisifd->index);
+-		return 0;
++		return submission ? -EPIPE : 0;
+ 	}
+ 
+ 	if (g_debug_ldi_underflow) {
+ 		if (g_err_status & (DSS_PDP_LDI_UNDERFLOW | DSS_SDP_LDI_UNDERFLOW))
+-			return 0;
++			return submission ? -EIO : 0;
+ 	}
+ 
+ 	offset = fbi->var.xoffset * (fbi->var.bits_per_pixel >> 3) +
+@@ -360,7 +361,7 @@
+ 			hisi_cmdlist_dump_all_node(hisifd, NULL, cmdlist_idxs);
+ 		}
+ 
+-		if (strict) {
++		if (submission) {
+ 			ret = hisi_cmdlist_config_start(hisifd, pov_req->ovl_idx, cmdlist_idxs, 0);
+ 			if (ret) goto err_return;
+ 		} else {
+@@ -374,7 +375,12 @@
+ 		hisi_dss_dirty_region_updt_config(hisifd, pov_req);
+ 	}
+ 
+-	single_frame_update(hisifd);
++#if IS_ENABLED(CONFIG_DRM_FRD_DSS)
++	if (submission)
++		frd_dss_trigger_frame(hisifd, submission);
++	else
++#endif
++		single_frame_update(hisifd);
+ 	hisifb_frame_updated(hisifd);
+ 
+ 	hisifb_deactivate_vsync(hisifd);
+@@ -405,13 +411,14 @@
+ 
+ int hisi_overlay_pan_display(struct hisi_fb_data_type *hisifd)
+ {
+-	return hisi_overlay_pan_display_common(hisifd, false);
++	return hisi_overlay_pan_display_common(hisifd, NULL);
+ }
+ 
+ #if IS_ENABLED(CONFIG_DRM_FRD_DSS)
+-int hisi_overlay_pan_display_strict(struct hisi_fb_data_type *hisifd)
++int hisi_overlay_pan_display_strict(struct hisi_fb_data_type *hisifd,
++				    struct frd_dss_submission *submission)
+ {
+-	return hisi_overlay_pan_display_common(hisifd, true);
++	return hisi_overlay_pan_display_common(hisifd, submission);
+ }
+ #endif
+ 
+@@ -805,4 +812,4 @@
+ 	return ret;
+ }
+ 
+-/*lint +e776 +e737 +e574*/
+\ No newline at end of file
++/*lint +e776 +e737 +e574*/
+--- a/include/linux/frd_dss_bridge.h
++++ b/include/linux/frd_dss_bridge.h
+@@ -10,9 +10,26 @@
+     u32 hfront, hsync, hback, vfront, vsync, vback, clock_khz;
+     bool hsync_positive, vsync_positive;
+ };
++struct frd_dss_submission {
++    u32 cookie;
++    u32 earliest_te;
++    u32 fallback_te;
++};
++
++static inline bool frd_dss_te_reached(u32 sequence, u32 target)
++{
++    return (s32)(sequence - target) >= 0;
++}
++
++static inline bool frd_dss_early_flip(const struct frd_dss_submission *s,
++                                      u32 te, u32 cookie)
++{
++    return s->cookie && cookie == s->cookie &&
++           frd_dss_te_reached(te, s->earliest_te);
++}
+ #if IS_ENABLED(CONFIG_DRM_FRD_DSS)
+ int frd_dss_get_mode(struct frd_dss_mode *mode);
+-int frd_dss_acquire(void *owner, void (*vblank)(void *, u32));
++int frd_dss_acquire(void *owner, void (*notify)(void *, u32, u32, bool));
+ void frd_dss_release(void *owner);
+ bool frd_dss_owned_by(void *owner);
+ /* Called under the corresponding fb_info->lock. A positive result is a
+@@ -26,9 +43,13 @@
+ bool frd_dss_fb_ioctl_allowed(struct fb_info *info, unsigned int cmd);
+ int frd_dss_power(void *owner, bool enabled);
+ int frd_dss_present(void *owner, const void *pixels, u32 stride,
+-                    u32 width, u32 height, u32 *submitted_sequence);
++                    u32 width, u32 height, struct frd_dss_submission *submission);
+ u32 frd_dss_sequence(void);
+ void frd_dss_vsync_notify(struct hisi_fb_data_type *hisifd);
++u32 frd_dss_vactive_cookie(struct hisi_fb_data_type *hisifd);
++void frd_dss_vactive_notify(struct hisi_fb_data_type *hisifd, u32 cookie);
++void frd_dss_trigger_frame(struct hisi_fb_data_type *hisifd,
++                           struct frd_dss_submission *submission);
+ #else
+ static inline u64 frd_dss_aux_begin(struct hisi_fb_data_type *fd) { return 0; }
+ static inline void frd_dss_aux_fault(struct hisi_fb_data_type *fd) { }
+@@ -38,5 +59,7 @@
+ static inline bool frd_dss_aux_restricted(struct fb_info *info) { return false; }
+ static inline bool frd_dss_fb_ioctl_allowed(struct fb_info *info, unsigned int cmd) { return true; }
+ static inline void frd_dss_vsync_notify(struct hisi_fb_data_type *hisifd) { }
++static inline u32 frd_dss_vactive_cookie(struct hisi_fb_data_type *hisifd) { return 0; }
++static inline void frd_dss_vactive_notify(struct hisi_fb_data_type *hisifd, u32 cookie) { }
+ #endif
+ #endif

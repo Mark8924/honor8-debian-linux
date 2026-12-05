@@ -1,0 +1,8 @@
+{
+  "version": "25.0.7",
+  "archive_sha256": "592272df3cf01e85e7db300c449df5061092574d099da275d19e97ef0510f8a6",
+  "archive_bytes": 46849080,
+  "official_checksum_url": "https://docs.mesa3d.org/relnotes/25.0.7.html",
+  "archive_url": "https://archive.mesa3d.org/mesa-25.0.7.tar.xz",
+  "public_source_only": true
+}

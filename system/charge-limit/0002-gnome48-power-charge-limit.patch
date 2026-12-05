@@ -1,0 +1,118 @@
+--- a/panels/power/cc-power-panel.c
++++ b/panels/power/cc-power-panel.c
+@@ -1337,6 +1337,107 @@
+   gtk_widget_class_bind_template_callback (widget_class, update_suspend_notice_visibility);
+ }
+ 
++#define FRD_CHARGE_THRESHOLD "/sys/class/hw_power/charger/charge_data/charge_control_end_threshold"
++#define FRD_CHARGE_COMMAND "/usr/local/sbin/frd-charge-limit"
++#define FRD_CHARGE_POLICY "/usr/share/polkit-1/actions/org.frd.charge-limit.policy"
++
++typedef struct
++{
++  AdwSwitchRow *enabled;
++  AdwSpinRow *threshold;
++} FrdChargeLimitRows;
++
++static gboolean
++frd_read_charge_limit (guint64 *limit)
++{
++  g_autofree char *text = NULL;
++
++  return g_file_get_contents (FRD_CHARGE_THRESHOLD, &text, NULL, NULL) &&
++         g_ascii_string_to_unsigned (g_strstrip (text), 10, 0, 100, limit, NULL) &&
++         (*limit == 0 || *limit >= 50);
++}
++
++static void
++frd_charge_limit_applied (GObject      *source,
++                          GAsyncResult *result,
++                          gpointer      user_data)
++{
++  g_autoptr(AdwPreferencesGroup) group = user_data;
++  gboolean success;
++
++  success = g_subprocess_wait_check_finish (G_SUBPROCESS (source), result, NULL);
++  adw_preferences_group_set_description (group,
++    success ? _("Charging resumes five percentage points below the limit.")
++            : _("The charging limit could not be saved. Check administrator authentication and try again."));
++  gtk_widget_set_sensitive (GTK_WIDGET (group), TRUE);
++}
++
++static void
++frd_charge_limit_apply (GtkButton *button,
++                        AdwPreferencesGroup *group)
++{
++  FrdChargeLimitRows *rows = g_object_get_data (G_OBJECT (group), "frd-charge-limit-rows");
++  g_autoptr(GSubprocess) process = NULL;
++  char argument[4];
++  gint threshold = 0;
++
++  if (adw_switch_row_get_active (rows->enabled))
++    threshold = (gint) (adw_spin_row_get_value (rows->threshold) + 0.5);
++
++  g_snprintf (argument, sizeof argument, "%d", threshold);
++  process = g_subprocess_new (G_SUBPROCESS_FLAGS_STDOUT_SILENCE |
++                              G_SUBPROCESS_FLAGS_STDERR_SILENCE,
++                              NULL, "/usr/bin/pkexec", "--disable-internal-agent",
++                              FRD_CHARGE_COMMAND, argument, NULL);
++  if (!process)
++    {
++      adw_preferences_group_set_description (group, _("Could not start administrator authentication."));
++      return;
++    }
++
++  gtk_widget_set_sensitive (GTK_WIDGET (group), FALSE);
++  g_subprocess_wait_check_async (process, NULL, frd_charge_limit_applied,
++                                 g_object_ref (group));
++}
++
++static void
++setup_frd_charge_limit (CcPowerPanel *self)
++{
++  AdwPreferencesGroup *group;
++  FrdChargeLimitRows *rows;
++  GtkWidget *apply;
++  guint64 limit = 0;
++
++  if (!frd_read_charge_limit (&limit) ||
++      !g_file_test (FRD_CHARGE_COMMAND, G_FILE_TEST_IS_EXECUTABLE) ||
++      !g_file_test (FRD_CHARGE_POLICY, G_FILE_TEST_IS_REGULAR) ||
++      !g_file_test ("/usr/bin/pkexec", G_FILE_TEST_IS_EXECUTABLE))
++    return;
++
++  group = ADW_PREFERENCES_GROUP (adw_preferences_group_new ());
++  adw_preferences_group_set_title (group, _("Battery Charge Limit"));
++  adw_preferences_group_set_description (group, _("Charging resumes five percentage points below the limit."));
++
++  rows = g_new0 (FrdChargeLimitRows, 1);
++  g_object_set_data_full (G_OBJECT (group), "frd-charge-limit-rows", rows, g_free);
++  rows->enabled = ADW_SWITCH_ROW (adw_switch_row_new ());
++  adw_preferences_row_set_title (ADW_PREFERENCES_ROW (rows->enabled), _("Limit Charging"));
++  adw_switch_row_set_active (rows->enabled, limit >= 50 && limit < 100);
++  adw_preferences_group_add (group, GTK_WIDGET (rows->enabled));
++
++  rows->threshold = ADW_SPIN_ROW (adw_spin_row_new_with_range (50, 99, 1));
++  adw_preferences_row_set_title (ADW_PREFERENCES_ROW (rows->threshold), _("Stop Charging At (%)"));
++  adw_spin_row_set_value (rows->threshold, limit >= 50 && limit < 100 ? limit : 80);
++  g_object_bind_property (rows->enabled, "active", rows->threshold, "sensitive", G_BINDING_SYNC_CREATE);
++  adw_preferences_group_add (group, GTK_WIDGET (rows->threshold));
++
++  apply = gtk_button_new_with_label (_("Apply"));
++  gtk_widget_set_valign (apply, GTK_ALIGN_CENTER);
++  g_signal_connect (apply, "clicked", G_CALLBACK (frd_charge_limit_apply), group);
++  adw_preferences_group_set_header_suffix (group, apply);
++  adw_preferences_page_add (self->general_page, group);
++}
++
+ static void
+ cc_power_panel_init (CcPowerPanel *self)
+ {
+@@ -1380,6 +1481,7 @@
+                    G_SETTINGS_BIND_DEFAULT);
+ 
+   setup_general_section (self);
++  setup_frd_charge_limit (self);
+ 
+   /* populate batteries */
+   g_signal_connect_object (self->up_client, "device-added", G_CALLBACK (up_client_device_added), self, G_CONNECT_SWAPPED);

@@ -1,0 +1,17 @@
+[Unit]
+Description=Honor 8 short power press toggles the GNOME display
+After=systemd-udev-trigger.service
+
+[Service]
+Type=exec
+ExecStart=/usr/bin/python3 -I -S -B /usr/local/libexec/frd-power-key-display.py
+Restart=on-failure
+RestartSec=2s
+NoNewPrivileges=yes
+CapabilityBoundingSet=CAP_SETUID CAP_SETGID
+ProtectSystem=full
+PrivateTmp=yes
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

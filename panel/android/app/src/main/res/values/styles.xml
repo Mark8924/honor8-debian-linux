@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.Honor8Panel.Dark" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">#050914</item>
+        <item name="android:statusBarColor">#050914</item>
+        <item name="android:navigationBarColor">#050914</item>
+        <item name="android:windowLightStatusBar">false</item>
+    </style>
+
+    <style name="Theme.Honor8Panel.Light" parent="android:Theme.Material.Light.NoActionBar">
+        <item name="android:windowBackground">#EEF3FA</item>
+        <item name="android:statusBarColor">#EEF3FA</item>
+        <item name="android:navigationBarColor">#EEF3FA</item>
+        <item name="android:windowLightStatusBar">true</item>
+    </style>
+</resources>
